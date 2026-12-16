@@ -98,7 +98,7 @@ export function RoomView({ roomId }: { roomId: string }) {
 
       {justCreated && room.stage === "problem" && (
         <div className="rounded-xl bg-sky-50 p-3 text-sm text-sky-900">
-          Room created. Share the invite link below with everyone who&apos;s deciding, then write your take.
+          Room created. Share the invite link below with everyone who&apos;s deciding, then answer the question below.
         </div>
       )}
 

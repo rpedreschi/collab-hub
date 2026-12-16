@@ -8,9 +8,40 @@ import { colorFor } from "./colors";
 
 type Act = (a: Action) => Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }>;
 
-const PRIVATE_NOTE = "Only you can see this. Others see the AI's merged version.";
+const PRIVATE_NOTE = "🔒 Only you see what you write. Others only see the AI's combined version.";
 
 // ---------------------------------------------------------------- shared bits
+
+/** "Step 2 of 3" for the main steps; compromise and tiebreak are extra rounds. */
+function stepLabel(s: RoomState, key: "problem" | "options" | "pick" | "extra"): string {
+  if (key === "extra") return "Extra round";
+  const steps = ["problem", ...(s.room.options_source === "ai_all" ? [] : ["options"]), "pick"];
+  return `Step ${steps.indexOf(key) + 1} of ${steps.length}`;
+}
+
+function StepHeader({
+  s,
+  step,
+  title,
+  children,
+}: {
+  s: RoomState;
+  step: Parameters<typeof stepLabel>[1];
+  title: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="text-xs font-medium uppercase tracking-wide text-stone-400">{stepLabel(s, step)}</div>
+      <h2 className="text-lg font-semibold leading-snug">{title}</h2>
+      {children && <div className="text-sm text-stone-600">{children}</div>}
+    </div>
+  );
+}
+
+function NextUp({ children }: { children: React.ReactNode }) {
+  return <p className="text-xs text-stone-500">Next: {children}</p>;
+}
 
 export function SharedProblem({ s, collapsed = false }: { s: RoomState; collapsed?: boolean }) {
   const [open, setOpen] = useState(!collapsed);
@@ -65,26 +96,29 @@ export function ProblemStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
   const [text, setText] = useState(s.mine.problem ?? "");
   const [editing, setEditing] = useState(!s.mine.problem);
   const [busy, setBusy] = useState(false);
-  if (s.me.role === "tiebreaker") return <Waiting>The group is still describing the problem.</Waiting>;
+  if (s.me.role === "tiebreaker") return <Waiting>The group is still sharing what matters to them.</Waiting>;
 
   if (!editing)
     return (
       <section className="card space-y-3">
-        <h2 className="font-semibold">Your take is in ✓</h2>
-        <p className="whitespace-pre-wrap text-stone-700">{s.mine.problem}</p>
+        <StepHeader s={s} step="problem" title="Your answer is in ✓" />
+        <p className="whitespace-pre-wrap rounded-xl bg-stone-50 p-3 text-stone-700">{s.mine.problem}</p>
         <p className="text-xs text-stone-500">{PRIVATE_NOTE}</p>
+        <NextUp>once everyone has answered, the AI writes one shared summary and shows how each answer shaped it.</NextUp>
         <button className="btn-secondary w-full" onClick={() => setEditing(true)}>
-          Edit
+          Edit my answer
         </button>
       </section>
     );
 
   return (
     <section className="card space-y-3">
-      <h2 className="font-semibold">What are we deciding, and what matters to you?</h2>
+      <StepHeader s={s} step="problem" title="What matters to you?">
+        Tell us what you care about for <b>“{s.room.title}”</b>. Think budget, timing, must-haves, deal-breakers.
+      </StepHeader>
       <textarea
         className="input min-h-40"
-        placeholder="E.g. Somewhere we can talk, not too pricey, I've had pizza twice this week…"
+        placeholder="E.g. Somewhere quiet enough to talk. Under $30 each. Not pizza, I've had it twice this week."
         value={text}
         maxLength={4000}
         onChange={(e) => {
@@ -93,6 +127,7 @@ export function ProblemStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
         }}
       />
       <p className="text-xs text-stone-500">{PRIVATE_NOTE}</p>
+      <NextUp>once everyone has answered, the AI combines them into one shared summary of what you&apos;re deciding.</NextUp>
       <button
         className="btn-primary w-full"
         disabled={busy || !text.trim()}
@@ -121,10 +156,10 @@ export function OptionsStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
     <div className="space-y-4">
       <SharedProblem s={s} />
       {s.me.role === "tiebreaker" ? (
-        <Waiting>The group is adding options.</Waiting>
+        <Waiting>The group is suggesting options.</Waiting>
       ) : !editing ? (
         <section className="card space-y-3">
-          <h2 className="font-semibold">Your options are in ✓</h2>
+          <StepHeader s={s} step="options" title="Your ideas are in ✓" />
           {s.mine.options.length ? (
             <ul className="list-disc pl-5 text-stone-700">
               {s.mine.options.map((o, i) => (
@@ -135,14 +170,16 @@ export function OptionsStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
             <p className="text-stone-600">You left it to the others and the AI.</p>
           )}
           <p className="text-xs text-stone-500">{PRIVATE_NOTE}</p>
+          <NextUp>once everyone has added ideas, you&apos;ll each pick your favorite from the combined list.</NextUp>
           <button className="btn-secondary w-full" onClick={() => setEditing(true)}>
-            Edit
+            Edit my ideas
           </button>
         </section>
       ) : (
         <section className="card space-y-3">
-          <h2 className="font-semibold">Add your options</h2>
-          <p className="text-sm text-stone-600">The AI will merge duplicates and add a few ideas of its own.</p>
+          <StepHeader s={s} step="options" title="What are the options?">
+            Add any ideas you have, one per box. The summary above is what everyone cares about. No ideas? That&apos;s fine, skip it.
+          </StepHeader>
           {items.map((v, i) => (
             <div key={i} className="flex gap-2">
               <input
@@ -174,6 +211,7 @@ export function OptionsStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
             </button>
           )}
           <p className="text-xs text-stone-500">{PRIVATE_NOTE}</p>
+          <NextUp>the AI merges duplicates, adds a few ideas of its own, and you each pick one.</NextUp>
           <button
             className="btn-primary w-full"
             disabled={busy}
@@ -185,7 +223,7 @@ export function OptionsStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
               if (r.ok) setEditing(false);
             }}
           >
-            {items.some((t) => t.trim()) ? "Submit privately" : "No ideas, let the others decide"}
+            {items.some((t) => t.trim()) ? "Submit privately" : "Skip, I have no ideas"}
           </button>
         </section>
       )}
@@ -273,9 +311,11 @@ export function PickStage({ s, act }: { s: RoomState; act: Act }) {
   if (s.me.role === "tiebreaker") return <Waiting>The group is picking.</Waiting>;
   return (
     <section className="space-y-3">
-      <div className="card">
-        <h2 className="font-semibold">Pick one</h2>
-        <p className="text-sm text-stone-600">Picks stay hidden until everyone has chosen.</p>
+      <div className="card space-y-2">
+        <StepHeader s={s} step="pick" title="Which one do you want?">
+          Tap your favorite, then submit. 🔒 Nobody sees anyone&apos;s pick until everyone has chosen.
+        </StepHeader>
+        <NextUp>if you all agree, or most of you do, that&apos;s the decision. If not, the AI suggests a compromise.</NextUp>
         <OptionsAttribution s={s} />
       </div>
       <OptionList s={s} selected={sel} onSelect={setSel} />
@@ -321,7 +361,11 @@ export function CompromiseStage({ s, act }: { s: RoomState; act: Act }) {
   };
   return (
     <div className="space-y-4">
-      <p className="text-stone-600">You picked different things, so the AI suggested a compromise.</p>
+      <div className="card">
+        <StepHeader s={s} step="extra" title="Can you live with this?">
+          You picked different things, so the AI suggested a compromise based on everyone&apos;s answers.
+        </StepHeader>
+      </div>
       <Recommendation s={s} payload={rec} title="AI compromise" />
       {s.me.role !== "tiebreaker" && (
         <div className="grid grid-cols-2 gap-2">
@@ -333,9 +377,7 @@ export function CompromiseStage({ s, act }: { s: RoomState; act: Act }) {
           </button>
         </div>
       )}
-      <p className="text-sm text-stone-500">
-        If anyone rejects it, you can each bring in someone to break the tie.
-      </p>
+      <NextUp>if everyone accepts, it&apos;s decided. If anyone rejects it, you can each invite someone to break the tie.</NextUp>
       <section className="space-y-2">
         <h3 className="font-semibold">Everyone&apos;s picks</h3>
         <OptionList s={s} showPicks highlight={rec.optionId} />
@@ -356,8 +398,10 @@ export function TiebreakStage({ s, act }: { s: RoomState; act: Act }) {
     return (
       <div className="space-y-4">
         <div className="card">
-          <h2 className="font-semibold">You&apos;re the tiebreaker</h2>
-          <p className="text-sm text-stone-600">Read what the group is deciding, then pick the option you think is best.</p>
+          <StepHeader s={s} step="extra" title="You're the tiebreaker">
+            The group is split. Read what they&apos;re deciding below, then pick the option you think is best. Your pick
+            stays private until the end.
+          </StepHeader>
         </div>
         <SharedProblem s={s} />
         <PickForTiebreaker s={s} act={act} />
@@ -372,12 +416,12 @@ export function TiebreakStage({ s, act }: { s: RoomState; act: Act }) {
 
   return (
     <div className="space-y-4">
-      <div className="card space-y-1">
-        <h2 className="font-semibold">The compromise was rejected</h2>
-        <p className="text-sm text-stone-600">
-          Each of you can invite someone to break the tie. They&apos;ll see the shared problem and options, then pick. If
-          nobody is invited, or it&apos;s still split, the AI makes the final call.
-        </p>
+      <div className="card space-y-2">
+        <StepHeader s={s} step="extra" title="Bring in a tiebreaker?">
+          The compromise was rejected. Each of you can invite one person you trust to pick. They see the shared summary
+          and the options, but not your private answers.
+        </StepHeader>
+        <NextUp>once tiebreakers have picked, the most-picked option wins. If it&apos;s still split, or nobody is invited, the AI makes the final call.</NextUp>
       </div>
       {!doneInviting && (
         <section className="card space-y-3">
