@@ -44,10 +44,17 @@ class Person {
     userIds.push(u.user.id);
     const { data, error: e2 } = await admin.auth.admin.generateLink({ type: "magiclink", email });
     if (e2) throw e2;
-    const res = await fetch(
-      `${BASE}/auth/confirm?token_hash=${data.properties.hashed_token}&type=email&next=/`,
-      { redirect: "manual" },
-    );
+    const link = `${BASE}/auth/confirm?token_hash=${data.properties.hashed_token}&type=email&next=/`;
+    // A link preview only GETs: that must not sign anyone in or use up the link.
+    const preview = await fetch(link, { redirect: "manual" });
+    expect(preview.headers.get("location")).toContain("/auth/continue");
+    expect(preview.headers.getSetCookie().some((c) => c.includes("auth-token"))).toBe(false);
+    // The person taps "Tap to sign in", which POSTs the form.
+    const res = await fetch(`${BASE}/auth/confirm`, {
+      method: "POST",
+      redirect: "manual",
+      body: new URLSearchParams({ token_hash: data.properties.hashed_token, type: "email", next: "/" }),
+    });
     this.absorb(res);
     expect(res.headers.get("location")).not.toContain("error");
   }
