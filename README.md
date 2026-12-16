@@ -73,6 +73,7 @@ You need Node 20+ and a Supabase project (free tier is fine). Docker isn't requi
 ```bash
 npm test          # vote-counting unit tests
 npm run test:rls  # privacy test against your Supabase project (creates and deletes 3 throwaway users)
+npm run test:e2e  # full decision flow against a running app (start npm run dev first)
 ```
 
 The RLS test signs in as "Rachel" and "Andy" and checks that neither can read the other's problem entry, option submissions or picks before reveal, that outsiders see nothing, and that members can't change picks or stages directly.
