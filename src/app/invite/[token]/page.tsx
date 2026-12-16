@@ -3,6 +3,9 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { LoginForm } from "@/components/LoginForm";
 import { AcceptInvite } from "@/components/AcceptInvite";
 
+// Per-user page (reads the session): render per request.
+export const instant = false;
+
 export default async function InvitePage({ params }: PageProps<"/invite/[token]">) {
   const { token } = await params;
   const { supabase, user } = await getUser();

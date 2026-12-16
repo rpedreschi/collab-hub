@@ -368,6 +368,12 @@ async function fromTiebreak(ctx: Ctx, reason: StageLogEntry["reason"]) {
  */
 export async function advance(roomId: string, opts: { force?: boolean } = {}): Promise<void> {
   const db = createAdminClient();
+  // Cheap check without the lock first, so ordinary submissions don't briefly
+  // lock the room (which would bounce someone else submitting at the same time).
+  const { data: peek } = await db.from("rooms").select("*").eq("id", roomId).maybeSingle();
+  if (!peek || peek.stage === "done" || peek.busy) return;
+  if (!(await readiness(await loadCtx(db, peek as RoomRow), !!opts.force)).ready) return;
+
   const room = await claim(db, roomId);
   if (!room) return;
   let error: string | null = null;

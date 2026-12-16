@@ -9,7 +9,8 @@
     "lint": "eslint",
     "test": "vitest run tests/tally.test.ts",
     "test:rls": "vitest run tests/rls.test.ts",
-    "db:push": "supabase db push"
+    "db:push": "supabase db push",
+    "test:e2e": "vitest run tests/flow.e2e.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.22.0",

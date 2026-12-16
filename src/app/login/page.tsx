@@ -1,5 +1,8 @@
 import { LoginForm } from "@/components/LoginForm";
 
+// Per-user page (reads the session): render per request.
+export const instant = false;
+
 export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const sp = await searchParams;
   const next = typeof sp.next === "string" && sp.next.startsWith("/") ? sp.next : "/";

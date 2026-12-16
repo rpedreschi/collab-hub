@@ -135,7 +135,8 @@ export async function mergeProblem(args: {
   if (aiStubbed()) {
     const segments: Segment[] = args.entries.length
       ? args.entries.map((e) => ({
-          text: `${e.member.name} cares about: ${e.text.slice(0, 140)}`,
+          // Never echo private text, even in stub mode.
+          text: `${e.member.name} shared what matters to them (stub mode: add an Anthropic key to see a real merge).`,
           memberIds: [e.member.id],
         }))
       : [{ text: `We need to decide: ${args.title}.`, memberIds: [] }];

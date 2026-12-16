@@ -47,19 +47,21 @@ describe.skipIf(!enabled)("RLS privacy", () => {
     andy = a.client;
     outsider = o.client;
 
-    const { data: room } = await admin
+    const { data: room, error: roomErr } = await admin
       .from("rooms")
       .insert({ title: "RLS test", created_by: r.id, mode: "live", add_policy: "direct", options_source: "fill", stage: "problem" })
       .select("id")
       .single();
+    if (roomErr) throw roomErr;
     roomId = room!.id;
     const { data: ms } = await admin
       .from("members")
       .insert([
-        { room_id: roomId, user_id: r.id, display_name: "Rachel", role: "creator" },
+        { room_id: roomId, user_id: r.id, display_name: "Rachel", role: "creator", color: 0 },
         { room_id: roomId, user_id: a.id, display_name: "Andy", role: "member", color: 1 },
       ])
       .select("id, display_name");
+    if (!ms) throw new Error("member insert failed");
     rMember = ms!.find((m) => m.display_name === "Rachel")!.id;
     aMember = ms!.find((m) => m.display_name === "Andy")!.id;
 

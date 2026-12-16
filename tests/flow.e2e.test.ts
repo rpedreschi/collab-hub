@@ -1,0 +1,171 @@
+/**
+ * End-to-end run of a full decision against a running app (npm run dev) and
+ * the real Supabase project. Three throwaway users sign in with generated
+ * magic links (no email sent) and go through: problem -> options -> split
+ * pick -> compromise -> reject -> tiebreaker invited -> still split -> AI
+ * final call. Users and the room are deleted afterwards.
+ *
+ * Run: npm run dev   (in another terminal), then npm run test:e2e
+ */
+import { config } from "dotenv";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createClient } from "@supabase/supabase-js";
+import { randomUUID } from "node:crypto";
+
+config({ path: ".env.local" });
+const BASE = process.env.E2E_BASE_URL ?? "http://localhost:3000";
+const URL = process.env.NEXT_PUBLIC_SUPABASE_URL!;
+const SERVICE = process.env.SUPABASE_SERVICE_ROLE_KEY!;
+const admin = createClient(URL, SERVICE, { auth: { persistSession: false } });
+const run = randomUUID().slice(0, 8);
+const userIds: string[] = [];
+let roomId = "";
+
+class Person {
+  cookies = new Map<string, string>();
+  constructor(public name: string) {}
+  private absorb(res: Response) {
+    for (const c of res.headers.getSetCookie()) {
+      const [pair] = c.split(";");
+      const i = pair.indexOf("=");
+      const k = pair.slice(0, i);
+      const v = pair.slice(i + 1);
+      if (v) this.cookies.set(k, v);
+      else this.cookies.delete(k);
+    }
+  }
+  private get cookieHeader() {
+    return [...this.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
+  }
+  async signIn() {
+    const email = `e2e-${this.name.toLowerCase()}-${run}@example.test`;
+    const { data: u, error } = await admin.auth.admin.createUser({ email, email_confirm: true });
+    if (error) throw error;
+    userIds.push(u.user.id);
+    const { data, error: e2 } = await admin.auth.admin.generateLink({ type: "magiclink", email });
+    if (e2) throw e2;
+    const res = await fetch(
+      `${BASE}/auth/confirm?token_hash=${data.properties.hashed_token}&type=email&next=/`,
+      { redirect: "manual" },
+    );
+    this.absorb(res);
+    expect(res.headers.get("location")).not.toContain("error");
+  }
+  async api(path: string, body?: unknown) {
+    const res = await fetch(`${BASE}${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { cookie: this.cookieHeader, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    this.absorb(res);
+    const json = await res.json();
+    if (!res.ok) throw new Error(`${this.name} ${path}: ${res.status} ${JSON.stringify(json)}`);
+    return json;
+  }
+  state() {
+    return this.api(`/api/rooms/${roomId}`);
+  }
+  act(a: Record<string, unknown>) {
+    return this.api(`/api/rooms/${roomId}`, a);
+  }
+}
+
+async function waitForStage(p: Person, stage: string, ms = 90000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const s = await p.state();
+    if (s.room.stage === stage && !s.room.busy) return s;
+    if (s.room.last_error) throw new Error(`AI step failed: ${s.room.last_error}`);
+    if (Date.now() > end) throw new Error(`timed out waiting for ${stage}, at ${s.room.stage}`);
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+const rachel = new Person("Rachel");
+const andy = new Person("Andy");
+const tess = new Person("Tess");
+
+describe("full decision flow", () => {
+  beforeAll(async () => {
+    const res = await fetch(BASE).catch(() => null);
+    if (!res) throw new Error(`App not running at ${BASE}. Start it with npm run dev.`);
+    await rachel.signIn();
+    await andy.signIn();
+    await tess.signIn();
+  }, 60000);
+
+  afterAll(async () => {
+    if (roomId) await admin.from("rooms").delete().eq("id", roomId);
+    for (const id of userIds) await admin.auth.admin.deleteUser(id);
+  });
+
+  it("runs problem -> options -> split -> compromise -> reject -> tiebreak -> final call", async () => {
+    // Create (Rachel) and join (Andy via the group link)
+    const created = await rachel.api("/api/rooms", {
+      title: "Where should we eat Friday?",
+      useCase: "dinner",
+      displayName: "Rachel",
+      mode: "live",
+      addPolicy: "direct",
+      optionsSource: "fill",
+      deadlineHours: 24,
+      invites: [],
+    });
+    roomId = created.id;
+    const groupToken = created.invites[0].token;
+    await andy.api(`/api/invites/${groupToken}`, { displayName: "Andy" });
+
+    // Problem: private entries
+    await rachel.act({ type: "submit_problem", text: "Somewhere quiet where we can talk. Not too pricey." });
+    let s = await andy.state();
+    expect(s.mine.problem).toBeNull(); // Andy can't see Rachel's entry
+    expect(JSON.stringify(s)).not.toContain("Somewhere quiet");
+    await andy.act({ type: "submit_problem", text: "I want spicy food and I'm starving, so close by." });
+
+    s = await waitForStage(andy, "options");
+    expect(s.outputs.problem.payload.segments.length).toBeGreaterThan(0);
+    expect(s.outputs.problem.payload.contributions).toHaveLength(2);
+    expect(JSON.stringify(s)).not.toContain("Somewhere quiet"); // raw text never shared
+
+    // Options
+    await rachel.act({ type: "submit_options", texts: ["Quiet Italian bistro"] });
+    await andy.act({ type: "submit_options", texts: ["Sichuan place on Main St"] });
+    s = await waitForStage(rachel, "pick");
+    expect(s.options.some((o: { source: string }) => o.source === "ai")).toBe(true);
+    expect(s.outputs.options.payload.contributions).toHaveLength(2);
+
+    // Split picks
+    const opts = s.options as { id: string; text: string }[];
+    await rachel.act({ type: "pick", optionId: opts[0].id });
+    const beforeReveal = await andy.state();
+    expect(beforeReveal.picks.every((p: { member_id: string }) => p.member_id === beforeReveal.me.id)).toBe(true);
+    await andy.act({ type: "pick", optionId: opts[1].id });
+
+    s = await waitForStage(andy, "compromise");
+    expect(s.picks).toHaveLength(2); // revealed now
+    expect(s.outputs.recommend.payload.contributions).toHaveLength(2);
+
+    // Andy rejects -> tiebreak
+    await andy.act({ type: "respond_compromise", accept: false });
+    s = await waitForStage(rachel, "tiebreak");
+
+    // Rachel invites Tess as tiebreaker; Andy invites nobody
+    const inv = await rachel.act({ type: "invite", name: "Tess" });
+    await tess.api(`/api/invites/${inv.invite.token}`, { displayName: "Tess" });
+    const ts = await tess.state();
+    expect(ts.me.role).toBe("tiebreaker");
+    expect(ts.picks).toHaveLength(0); // can't see the earlier picks
+    expect(ts.outputs.problem).toBeTruthy();
+
+    await rachel.act({ type: "tiebreak_done" });
+    await andy.act({ type: "tiebreak_done" });
+    // Tess picks a third option, so it stays split -> AI final call
+    const third = opts.find((o) => o.id !== opts[0].id && o.id !== opts[1].id)!;
+    await tess.act({ type: "pick", optionId: third.id });
+
+    s = await waitForStage(rachel, "done");
+    expect(s.room.result.method).toBe("ai_final_call");
+    expect(s.outputs.final.payload.contributions.length).toBeGreaterThanOrEqual(2);
+    expect(s.room.result.optionId).toBeTruthy();
+  }, 300000);
+});

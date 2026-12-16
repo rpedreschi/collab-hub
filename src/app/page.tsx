@@ -5,6 +5,9 @@ import { SignOut } from "@/components/SignOut";
 import { stepFor, type MemberRow } from "@/lib/engine";
 import { STAGES, type Stage } from "@/lib/types";
 
+// Per-user page (reads the session): render per request.
+export const instant = false;
+
 export default async function Home() {
   const { supabase, user } = await getUser();
 
