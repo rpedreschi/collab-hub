@@ -52,7 +52,7 @@ You need Node 20+ and a Supabase project (free tier is fine). Docker isn't requi
 
 4. **Configure auth** in Supabase → Authentication:
    - **URL Configuration**: Site URL = `http://localhost:3000` (your Vercel URL in production). Add `http://localhost:3000/**` and `https://YOUR-APP.vercel.app/**` to Redirect URLs.
-   - **Email Templates** (recommended, so links work even if the email opens in a different browser than the one you signed in from, which is common on phones):
+   - **Email Templates** (optional; Supabase only lets you edit them after setting up custom SMTP). Recommended once you have SMTP, so links work even if the email opens in a different browser than the one you signed in from, which is common on phones):
      - *Magic Link*: link to `{{ .RedirectTo }}&token_hash={{ .TokenHash }}&type=email` and include `{{ .Token }}` as a 6-digit code.
      - *Invite user*: link to `{{ .RedirectTo }}&token_hash={{ .TokenHash }}&type=invite`.
    - The sign-in screen also accepts the 6-digit code, which always works.

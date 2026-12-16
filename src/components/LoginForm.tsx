@@ -41,8 +41,9 @@ export function LoginForm({ next = "/" }: { next?: string }) {
     return (
       <form onSubmit={verify} className="card space-y-3">
         <p className="text-stone-700">
-          Check <b>{email}</b>. Tap the link in the email, or type the code from it here.
+          Check <b>{email}</b> and tap the sign-in link. Open it on this device, in this browser.
         </p>
+        <p className="text-sm text-stone-500">If your email shows a 6-digit code instead, enter it here.</p>
         <input
           className="input tracking-widest"
           inputMode="numeric"
