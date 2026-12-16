@@ -21,7 +21,7 @@ export function LoginForm({ next = "/" }: { next?: string }) {
       options: { emailRedirectTo: `${location.origin}/auth/confirm?next=${encodeURIComponent(next)}` },
     });
     setBusy(false);
-    if (error) setErr(error.message);
+    if (error) setErr(friendly(error));
     else setSent(true);
   }
 
@@ -83,4 +83,13 @@ export function LoginForm({ next = "/" }: { next?: string }) {
       </button>
     </form>
   );
+}
+
+/** Turn Supabase auth errors into plain language. */
+function friendly(error: { message: string; status?: number; code?: string }): string {
+  const m = error.message.toLowerCase();
+  if (error.status === 429 || error.code === "over_email_send_rate_limit" || m.includes("rate limit"))
+    return "Too many sign-in emails were sent recently. Please wait a few minutes and try once more.";
+  if (m.includes("invalid") && m.includes("email")) return "That email address doesn't look right.";
+  return error.message;
 }
