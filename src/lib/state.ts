@@ -1,0 +1,130 @@
+import "server-only";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { stepFor, type MemberRow, type RoomRow } from "@/lib/engine";
+import type {
+  OptionsPayload,
+  ProblemPayload,
+  RecommendPayload,
+  RoomResult,
+  NominationAdvicePayload,
+} from "@/lib/types";
+
+// Builds everything one member may see about a room. It uses the member's own
+// Supabase client, so RLS decides what comes back: other people's private
+// entries are never in this payload.
+
+export interface RoomState {
+  room: RoomRow & { last_error: string | null; result: RoomResult | null; use_case: string };
+  me: MemberRow;
+  members: Pick<MemberRow, "id" | "display_name" | "role" | "color" | "joined_at">[];
+  submitted: Record<string, string[]>; // step -> member ids
+  waitingOnMe: boolean;
+  outputs: {
+    problem?: { id: string; payload: ProblemPayload };
+    options?: { id: string; payload: OptionsPayload };
+    recommend?: { id: string; payload: RecommendPayload };
+    final?: { id: string; payload: RecommendPayload };
+  };
+  options: { id: string; text: string; detail: string | null; source: string; merged_from: string[] }[];
+  mine: { problem: string | null; options: string[]; picks: Record<number, string> };
+  picks: { member_id: string; option_id: string; round: number }[]; // only revealed ones (RLS)
+  compromiseResponses: { member_id: string; accept: boolean }[];
+  invites: { id: string; token: string; email: string | null; name: string | null; role: string; status: string }[];
+  nominations: {
+    id: string;
+    nominated_by: string;
+    name: string;
+    reason: string | null;
+    status: string;
+    ai_advice: NominationAdvicePayload | null;
+    invite_token: string | null;
+    votes: { member_id: string; approve: boolean }[];
+  }[];
+}
+
+export async function loadRoomState(
+  supabase: SupabaseClient,
+  roomId: string,
+  userId: string,
+): Promise<RoomState | null> {
+  const { data: room } = await supabase.from("rooms").select("*").eq("id", roomId).maybeSingle();
+  if (!room) return null; // not a member (RLS) or doesn't exist
+
+  const [members, subs, outputs, options, problem, optSubs, picks, invites, noms, votes] =
+    await Promise.all([
+      supabase.from("members").select("*").eq("room_id", roomId).order("joined_at"),
+      supabase.from("submissions").select("member_id, step").eq("room_id", roomId),
+      supabase.from("ai_outputs").select("id, kind, payload, created_at").eq("room_id", roomId).order("created_at"),
+      supabase.from("options").select("id, text, detail, source, merged_from").eq("room_id", roomId).order("position"),
+      supabase.from("problem_entries").select("member_id, text").eq("room_id", roomId),
+      supabase.from("option_submissions").select("member_id, text").eq("room_id", roomId).order("created_at"),
+      supabase.from("picks").select("member_id, option_id, round").eq("room_id", roomId),
+      supabase.from("invites").select("id, token, email, name, role, status").eq("room_id", roomId).order("created_at"),
+      supabase.from("nominations").select("*").eq("room_id", roomId).order("created_at"),
+      supabase.from("nomination_votes").select("nomination_id, member_id, approve"),
+    ]);
+
+  const memberRows = (members.data ?? []) as MemberRow[];
+  const me = memberRows.find((m) => m.user_id === userId);
+  if (!me) return null;
+
+  const submitted: Record<string, string[]> = {};
+  for (const s of subs.data ?? []) (submitted[s.step] ??= []).push(s.member_id);
+
+  const out: RoomState["outputs"] = {};
+  for (const o of outputs.data ?? []) {
+    if (o.kind in { problem: 1, options: 1, recommend: 1, final: 1 })
+      (out as Record<string, unknown>)[o.kind] = { id: o.id, payload: o.payload };
+  }
+
+  const rec = out.recommend;
+  let compromiseResponses: RoomState["compromiseResponses"] = [];
+  if (rec) {
+    const { data } = await supabase
+      .from("compromise_responses")
+      .select("member_id, accept")
+      .eq("room_id", roomId)
+      .eq("ai_output_id", rec.id);
+    compromiseResponses = data ?? [];
+  }
+
+  const myPicks: Record<number, string> = {};
+  for (const p of picks.data ?? []) if (p.member_id === me.id) myPicks[p.round] = p.option_id;
+
+  const inviteRows = invites.data ?? [];
+  const step = stepFor(room.stage, me.role);
+
+  return {
+    room,
+    me,
+    members: memberRows.map(({ id, display_name, role, color, joined_at }) => ({
+      id,
+      display_name,
+      role,
+      color,
+      joined_at,
+    })),
+    submitted,
+    waitingOnMe: !!step && !(submitted[step] ?? []).includes(me.id) && !room.busy,
+    outputs: out,
+    options: options.data ?? [],
+    mine: {
+      problem: (problem.data ?? []).find((p) => p.member_id === me.id)?.text ?? null,
+      options: (optSubs.data ?? []).filter((o) => o.member_id === me.id).map((o) => o.text),
+      picks: myPicks,
+    },
+    picks: picks.data ?? [],
+    compromiseResponses,
+    invites: inviteRows,
+    nominations: (noms.data ?? []).map((n) => ({
+      id: n.id,
+      nominated_by: n.nominated_by,
+      name: n.name,
+      reason: n.reason,
+      status: n.status,
+      ai_advice: n.ai_advice,
+      invite_token: inviteRows.find((i) => i.id === n.invite_id)?.token ?? null,
+      votes: (votes.data ?? []).filter((v) => v.nomination_id === n.id),
+    })),
+  };
+}

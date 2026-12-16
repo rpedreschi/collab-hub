@@ -1,0 +1,414 @@
+import "server-only";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { buildOptions, finalCall, mergeProblem, recommend, type MemberRef } from "@/lib/ai";
+import { tallyPicks } from "@/lib/tally";
+import type {
+  Contribution,
+  ProblemPayload,
+  RecommendPayload,
+  ResolveMethod,
+  RoomResult,
+  Stage,
+  StageLogEntry,
+} from "@/lib/types";
+
+// The stage machine. Only server code calls this, with the service-role key.
+
+export interface RoomRow {
+  id: string;
+  title: string;
+  stage: Stage;
+  mode: "live" | "async";
+  add_policy: "direct" | "nominate";
+  options_source: "fill" | "ai_all";
+  deadline_hours: number;
+  stage_deadline: string | null;
+  busy: boolean;
+  busy_since: string | null;
+  stage_log: StageLogEntry[];
+  created_by: string;
+}
+
+export interface MemberRow {
+  id: string;
+  room_id: string;
+  user_id: string;
+  display_name: string;
+  role: "creator" | "member" | "tiebreaker";
+  color: number;
+  done_inviting: boolean;
+  joined_at: string;
+}
+
+/** The step a participant must complete in a stage, if any. */
+export function stepFor(stage: Stage, role: MemberRow["role"]): string | null {
+  if (role === "tiebreaker") return stage === "tiebreak" ? "pick2" : null;
+  switch (stage) {
+    case "problem":
+      return "problem";
+    case "options":
+      return "options";
+    case "pick":
+      return "pick1";
+    case "compromise":
+      return "compromise";
+    case "tiebreak":
+      return "tiebreak_done";
+    default:
+      return null;
+  }
+}
+
+export const isParticipant = (m: MemberRow) => m.role !== "tiebreaker";
+
+const LOCK_TIMEOUT_MS = 3 * 60 * 1000;
+
+async function claim(db: SupabaseClient, roomId: string): Promise<RoomRow | null> {
+  const staleBefore = new Date(Date.now() - LOCK_TIMEOUT_MS).toISOString();
+  const { data } = await db
+    .from("rooms")
+    .update({ busy: true, busy_since: new Date().toISOString() })
+    .eq("id", roomId)
+    .neq("stage", "done")
+    .or(`busy.eq.false,busy_since.lt.${staleBefore}`)
+    .select("*")
+    .maybeSingle();
+  return (data as RoomRow) ?? null;
+}
+
+async function release(db: SupabaseClient, roomId: string, error: string | null) {
+  await db.from("rooms").update({ busy: false, busy_since: null, last_error: error }).eq("id", roomId);
+}
+
+interface Ctx {
+  db: SupabaseClient;
+  room: RoomRow;
+  members: MemberRow[];
+  submitted: Set<string>; // `${memberId}:${step}`
+}
+
+async function loadCtx(db: SupabaseClient, room: RoomRow): Promise<Ctx> {
+  const [{ data: members }, { data: subs }] = await Promise.all([
+    db.from("members").select("*").eq("room_id", room.id).order("joined_at"),
+    db.from("submissions").select("member_id, step").eq("room_id", room.id),
+  ]);
+  return {
+    db,
+    room,
+    members: (members ?? []) as MemberRow[],
+    submitted: new Set((subs ?? []).map((s) => `${s.member_id}:${s.step}`)),
+  };
+}
+
+function missingFor(ctx: Ctx): string[] {
+  return ctx.members
+    .filter((m) => {
+      const step = stepFor(ctx.room.stage, m.role);
+      return step && !ctx.submitted.has(`${m.id}:${step}`);
+    })
+    .map((m) => m.id);
+}
+
+type Readiness = { ready: false } | { ready: true; reason: StageLogEntry["reason"] };
+
+async function readiness(ctx: Ctx, force: boolean): Promise<Readiness> {
+  const { room, db } = ctx;
+  const deadlinePassed = !!room.stage_deadline && new Date(room.stage_deadline) <= new Date();
+
+  if (room.stage === "compromise") {
+    const rec = await latestOutput(db, room.id, "recommend");
+    if (rec) {
+      const { data: resp } = await db
+        .from("compromise_responses")
+        .select("accept")
+        .eq("room_id", room.id)
+        .eq("ai_output_id", rec.id);
+      if ((resp ?? []).some((r) => !r.accept)) return { ready: true, reason: "rejected" };
+    }
+  }
+
+  if (room.stage === "tiebreak") {
+    const participantsDone = ctx.members
+      .filter(isParticipant)
+      .every((m) => ctx.submitted.has(`${m.id}:tiebreak_done`));
+    const tiebreakers = ctx.members.filter((m) => m.role === "tiebreaker");
+    const tiebreakersDone = tiebreakers.every((m) => ctx.submitted.has(`${m.id}:pick2`));
+    let pendingInvites = 0;
+    if (tiebreakers.length === 0) {
+      const { count } = await db
+        .from("invites")
+        .select("id", { count: "exact", head: true })
+        .eq("room_id", room.id)
+        .eq("role", "tiebreaker")
+        .eq("status", "pending");
+      pendingInvites = count ?? 0;
+    }
+    if (participantsDone && tiebreakersDone && (tiebreakers.length > 0 || pendingInvites === 0))
+      return { ready: true, reason: "all_submitted" };
+  } else if (missingFor(ctx).length === 0 && ctx.members.length > 0) {
+    return { ready: true, reason: room.stage === "compromise" ? "accepted" : "all_submitted" };
+  }
+
+  if (force) return { ready: true, reason: "forced" };
+  if (deadlinePassed) return { ready: true, reason: "deadline" };
+  return { ready: false };
+}
+
+async function latestOutput(db: SupabaseClient, roomId: string, kind: string) {
+  const { data } = await db
+    .from("ai_outputs")
+    .select("*")
+    .eq("room_id", roomId)
+    .eq("kind", kind)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return data as { id: string; payload: unknown } | null;
+}
+
+const ref = (m: MemberRow): MemberRef => ({ id: m.id, name: m.display_name });
+
+async function moveTo(ctx: Ctx, next: Stage, reason: StageLogEntry["reason"], extra: Record<string, unknown> = {}) {
+  const { room, db } = ctx;
+  const log: StageLogEntry = {
+    stage: room.stage,
+    at: new Date().toISOString(),
+    reason,
+    missing: missingFor(ctx),
+  };
+  const deadline =
+    room.mode === "async" && next !== "done"
+      ? new Date(Date.now() + room.deadline_hours * 3600 * 1000).toISOString()
+      : null;
+  const { error } = await db
+    .from("rooms")
+    .update({
+      stage: next,
+      stage_deadline: deadline,
+      stage_log: [...(room.stage_log ?? []), log],
+      ...extra,
+    })
+    .eq("id", room.id);
+  if (error) throw new Error(error.message);
+}
+
+async function saveOutput(db: SupabaseClient, roomId: string, kind: string, payload: unknown) {
+  const { data, error } = await db
+    .from("ai_outputs")
+    .insert({ room_id: roomId, kind, payload })
+    .select("id")
+    .single();
+  if (error) throw new Error(error.message);
+  return data.id as string;
+}
+
+async function finish(ctx: Ctx, reason: StageLogEntry["reason"], result: RoomResult, extra: Record<string, unknown> = {}) {
+  await moveTo(ctx, "done", reason, { result, ...extra });
+}
+
+// ---------------------------------------------------------------- stage handlers
+
+async function fromProblem(ctx: Ctx, reason: StageLogEntry["reason"]) {
+  const { db, room } = ctx;
+  const { data: entries } = await db
+    .from("problem_entries")
+    .select("member_id, text")
+    .eq("room_id", room.id);
+  const byId = new Map(ctx.members.map((m) => [m.id, m]));
+  const merged = await mergeProblem({
+    title: room.title,
+    entries: (entries ?? [])
+      .filter((e) => byId.has(e.member_id))
+      .map((e) => ({ member: ref(byId.get(e.member_id)!), text: e.text })),
+  });
+  const payload: ProblemPayload = { ...merged, missing: missingFor(ctx) };
+  await saveOutput(db, room.id, "problem", payload);
+
+  if (room.options_source === "ai_all") {
+    await createOptions(ctx, merged.statement, []);
+    await moveTo(ctx, "pick", reason);
+  } else {
+    await moveTo(ctx, "options", reason);
+  }
+}
+
+async function createOptions(ctx: Ctx, statement: string, memberOptions: { member: MemberRef; text: string }[]) {
+  const { db, room } = ctx;
+  const built = await buildOptions({
+    statement,
+    members: ctx.members.filter(isParticipant).map(ref),
+    memberOptions,
+    mode: room.options_source,
+  });
+  await db.from("options").delete().eq("room_id", room.id);
+  const { data: rows, error } = await db
+    .from("options")
+    .insert(
+      built.options.map((o, i) => ({
+        room_id: room.id,
+        position: i,
+        text: o.text,
+        detail: o.detail || null,
+        source: o.source,
+        merged_from: o.mergedFrom,
+      })),
+    )
+    .select("id, text, source, merged_from, position")
+    .order("position");
+  if (error) throw new Error(error.message);
+  await saveOutput(db, room.id, "options", {
+    options: (rows ?? []).map((r) => ({ id: r.id, text: r.text, source: r.source, mergedFrom: r.merged_from })),
+    contributions: built.contributions,
+    missing: room.stage === "options" ? missingFor(ctx) : [],
+  });
+}
+
+async function fromOptions(ctx: Ctx, reason: StageLogEntry["reason"]) {
+  const { db, room } = ctx;
+  const problem = await latestOutput(db, room.id, "problem");
+  const statement = (problem?.payload as ProblemPayload | undefined)?.statement ?? room.title;
+  const { data: subs } = await db
+    .from("option_submissions")
+    .select("member_id, text")
+    .eq("room_id", room.id)
+    .order("created_at");
+  const byId = new Map(ctx.members.map((m) => [m.id, m]));
+  await createOptions(
+    ctx,
+    statement,
+    (subs ?? []).filter((s) => byId.has(s.member_id)).map((s) => ({ member: ref(byId.get(s.member_id)!), text: s.text })),
+  );
+  await moveTo(ctx, "pick", reason);
+}
+
+async function decisionInputs(ctx: Ctx) {
+  const { db, room } = ctx;
+  const problem = (await latestOutput(db, room.id, "problem"))?.payload as ProblemPayload | undefined;
+  const [{ data: options }, { data: picks }] = await Promise.all([
+    db.from("options").select("id, text, detail").eq("room_id", room.id).order("position"),
+    db.from("picks").select("member_id, option_id, round").eq("room_id", room.id),
+  ]);
+  return {
+    statement: problem?.statement ?? room.title,
+    priorities: (problem?.contributions ?? []) as Contribution[],
+    options: options ?? [],
+    picks: (picks ?? []).map((p) => ({ memberId: p.member_id, optionId: p.option_id, round: p.round })),
+  };
+}
+
+async function fromPick(ctx: Ctx, reason: StageLogEntry["reason"]) {
+  const { db, room } = ctx;
+  const now = new Date().toISOString();
+  const inputs = await decisionInputs(ctx);
+  const round1 = inputs.picks.filter((p) => p.round === 1);
+  const outcome = tallyPicks(round1.map((p) => p.optionId));
+
+  if (outcome.kind !== "split") {
+    await finish(ctx, reason, { optionId: outcome.optionId, method: outcome.kind, tally: outcome.tally }, {
+      picks_revealed_at: now,
+    });
+    return;
+  }
+  if (inputs.options.length === 0) throw new Error("No options to choose from.");
+  const rec = await recommend({ ...inputs, members: ctx.members.filter(isParticipant).map(ref), picks: round1 });
+  const payload: RecommendPayload = { ...rec, missing: missingFor(ctx) };
+  await saveOutput(db, room.id, "recommend", payload);
+  await moveTo(ctx, "compromise", reason, { picks_revealed_at: now });
+}
+
+async function fromCompromise(ctx: Ctx, reason: StageLogEntry["reason"]) {
+  const rec = await latestOutput(ctx.db, ctx.room.id, "recommend");
+  const payload = rec?.payload as RecommendPayload | undefined;
+  if (reason === "rejected") {
+    await moveTo(ctx, "tiebreak", reason);
+    return;
+  }
+  const inputs = await decisionInputs(ctx);
+  const tally = tallyPicks(inputs.picks.filter((p) => p.round === 1).map((p) => p.optionId)).tally;
+  await finish(ctx, reason, {
+    optionId: payload?.optionId ?? null,
+    method: "ai_recommendation",
+    tally,
+    aiOutputId: rec?.id,
+  });
+}
+
+async function fromTiebreak(ctx: Ctx, reason: StageLogEntry["reason"]) {
+  const { db, room } = ctx;
+  const now = new Date().toISOString();
+  const inputs = await decisionInputs(ctx);
+  // Combine everyone's latest pick: original members' round 1 + tiebreakers' round 2.
+  const outcome = tallyPicks(inputs.picks.map((p) => p.optionId));
+  const hadTiebreakers = inputs.picks.some((p) => p.round === 2);
+
+  if (hadTiebreakers && outcome.kind !== "split") {
+    const method: ResolveMethod = outcome.kind === "unanimous" ? "tiebreak_unanimous" : "tiebreak_majority";
+    await finish(ctx, reason, { optionId: outcome.optionId, method, tally: outcome.tally }, { tiebreak_revealed_at: now });
+    return;
+  }
+  const rec = (await latestOutput(db, room.id, "recommend"))?.payload as RecommendPayload | undefined;
+  const fc = await finalCall({
+    ...inputs,
+    members: ctx.members.map(ref),
+    rejected: rec ? { optionId: rec.optionId, reasoning: rec.reasoning } : null,
+  });
+  const id = await saveOutput(db, room.id, "final", { ...fc, missing: missingFor(ctx) });
+  await finish(ctx, reason, { optionId: fc.optionId, method: "ai_final_call", tally: outcome.tally, aiOutputId: id }, {
+    tiebreak_revealed_at: now,
+  });
+}
+
+// ---------------------------------------------------------------- entry point
+
+/**
+ * Try to move a room to its next stage. Safe to call often and concurrently:
+ * a lock on the room row means only one caller does the work.
+ * `force` = creator pressed "move on now".
+ */
+export async function advance(roomId: string, opts: { force?: boolean } = {}): Promise<void> {
+  const db = createAdminClient();
+  const room = await claim(db, roomId);
+  if (!room) return;
+  let error: string | null = null;
+  try {
+    const ctx = await loadCtx(db, room);
+    const r = await readiness(ctx, !!opts.force);
+    if (!r.ready) return;
+    switch (room.stage) {
+      case "problem":
+        await fromProblem(ctx, r.reason);
+        break;
+      case "options":
+        await fromOptions(ctx, r.reason);
+        break;
+      case "pick":
+        await fromPick(ctx, r.reason);
+        break;
+      case "compromise":
+        await fromCompromise(ctx, r.reason);
+        break;
+      case "tiebreak":
+        await fromTiebreak(ctx, r.reason);
+        break;
+    }
+  } catch (err) {
+    console.error("advance failed", roomId, err);
+    error = err instanceof Error ? err.message : String(err);
+  } finally {
+    await release(db, roomId, error);
+  }
+}
+
+/** Advance every room whose deadline has passed. Called by cron. */
+export async function advanceOverdue(): Promise<number> {
+  const db = createAdminClient();
+  const { data } = await db
+    .from("rooms")
+    .select("id")
+    .neq("stage", "done")
+    .lt("stage_deadline", new Date().toISOString())
+    .limit(50);
+  for (const r of data ?? []) await advance(r.id);
+  return data?.length ?? 0;
+}
