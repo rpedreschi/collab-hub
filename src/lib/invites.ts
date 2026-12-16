@@ -23,7 +23,7 @@ export async function createInvite(
   const url = inviteUrl(data.token);
   const confirmUrl = `${env.siteUrl()}/auth/confirm?next=${encodeURIComponent(`/invite/${data.token}`)}`;
   const emailed = data.email ? await sendInviteEmail(db, data.email, confirmUrl) : false;
-  return { id: data.id as string, token: data.token as string, url, emailed };
+  return { id: data.id as string, token: data.token as string, url, email: data.email as string | null, emailed };
 }
 
 /**

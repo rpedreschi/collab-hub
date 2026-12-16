@@ -63,5 +63,8 @@ export async function POST(req: Request) {
       await createInvite(db, { roomId: room.id, invitedBy: me.id, email: inv.email || null, name: inv.name, role: "member" }),
     );
   }
-  return NextResponse.json({ id: room.id, invites: links });
+  // Emails that didn't go out (e.g. Supabase's hourly email limit), so the
+  // creator knows to share the link by hand.
+  const unsent = links.filter((l) => l.email && !l.emailed).length;
+  return NextResponse.json({ id: room.id, invites: links, unsent });
 }

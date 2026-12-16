@@ -26,7 +26,9 @@ function timeLeft(deadline: string, now: number) {
 export function RoomView({ roomId }: { roomId: string }) {
   const r = useRoom(roomId);
   const now = useNow();
-  const justCreated = useSearchParams().get("new") === "1";
+  const params = useSearchParams();
+  const justCreated = params.get("new") === "1";
+  const unsent = Number(params.get("unsent") ?? 0);
   const [actErr, setActErr] = useState<string | null>(null);
 
   if (r.error) return <p className="pt-6 text-stone-600">{r.error}</p>;
@@ -99,6 +101,12 @@ export function RoomView({ roomId }: { roomId: string }) {
       {justCreated && room.stage === "problem" && (
         <div className="rounded-xl bg-sky-50 p-3 text-sm text-sky-900">
           Room created. Share the invite link below with everyone who&apos;s deciding, then answer the question below.
+        </div>
+      )}
+      {justCreated && unsent > 0 && (
+        <div className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">
+          We couldn&apos;t email {unsent === 1 ? "your invite" : `${unsent} of your invites`}: too many emails were sent
+          recently. Send them the invite link below instead (text or chat works).
         </div>
       )}
 

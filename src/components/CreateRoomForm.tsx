@@ -68,7 +68,7 @@ export function CreateRoomForm({ defaultName }: { defaultName: string }) {
     const body = await res.json();
     setBusy(false);
     if (!res.ok) return setErr(body.error ?? "Couldn't create the room.");
-    router.push(`/rooms/${body.id}?new=1`);
+    router.push(`/rooms/${body.id}?new=1${body.unsent ? `&unsent=${body.unsent}` : ""}`);
   }
 
   return (
