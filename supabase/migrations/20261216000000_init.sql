@@ -9,7 +9,7 @@
 --   submissions) are only ever readable by their author. Picks become
 --   readable to the room only after their round is revealed, and only to
 --   members who had joined before the reveal.
--- * `submissions` is a non-sensitive "who has submitted what" table so the UI
+-- * "submissions" is a non-sensitive "who has submitted what" table so the UI
 --   can show "2 of 3 have submitted" and get realtime updates without seeing
 --   anyone's content.
 
