@@ -3,7 +3,7 @@ import { z } from "zod";
 import { getUser } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { loadRoomState } from "@/lib/state";
-import { advance, isParticipant, type MemberRow, type RoomRow } from "@/lib/engine";
+import { advance, isParticipant, RoundError, startRound, type MemberRow, type RoomRow } from "@/lib/engine";
 import { createInvite } from "@/lib/invites";
 import { nominationAdvice } from "@/lib/ai";
 import type { ProblemPayload } from "@/lib/types";
@@ -37,6 +37,8 @@ const Action = z.discriminatedUnion("type", [
   z.object({ type: z.literal("react"), optionId: z.string().uuid(), value: z.enum(["love", "fine", "no"]) }),
   z.object({ type: z.literal("comment"), text: z.string().trim().min(1).max(1000) }),
   z.object({ type: z.literal("ready"), ready: z.boolean() }),
+  z.object({ type: z.literal("narrow"), optionIds: z.array(z.string().uuid()).min(1).max(20) }),
+  z.object({ type: z.literal("restart") }),
   z.object({ type: z.literal("respond_compromise"), accept: z.boolean() }),
   z.object({ type: z.literal("invite"), email: z.string().email().optional().or(z.literal("")), name: z.string().max(60).optional() }),
   z.object({ type: z.literal("tiebreak_done") }),
@@ -116,8 +118,8 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
     case "react": {
       requireStage(room, "pick", "discuss");
       if (!participant) throw new HttpError(403, "Tiebreakers pick one option instead.");
-      const { data: opts } = await db.from("options").select("id").eq("room_id", room.id);
-      if (!(opts ?? []).some((o) => o.id === a.optionId)) throw new HttpError(400, "That option isn't in this room.");
+      const { data: opts } = await db.from("options").select("id").eq("room_id", room.id).eq("round", room.round);
+      if (!(opts ?? []).some((o) => o.id === a.optionId)) throw new HttpError(400, "That option isn't in this round.");
       await db.from("reactions").upsert(
         { room_id: room.id, member_id: me.id, option_id: a.optionId, value: a.value, updated_at: new Date().toISOString() },
         { onConflict: "room_id,member_id,option_id" },
@@ -133,7 +135,18 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
     }
     case "comment": {
       requireStage(room, "discuss", "compromise", "tiebreak");
-      await db.from("comments").insert({ room_id: room.id, member_id: me.id, text: a.text });
+      await db.from("comments").insert({ room_id: room.id, member_id: me.id, text: a.text, round: room.round });
+      return;
+    }
+    case "narrow":
+    case "restart": {
+      if (!participant) throw new HttpError(403, "Only original members can do this.");
+      try {
+        await startRound(room.id, me.id, a.type === "narrow" ? { mode: "narrow", optionIds: a.optionIds } : { mode: "restart" });
+      } catch (e) {
+        if (e instanceof RoundError) throw new HttpError(409, e.message);
+        throw e;
+      }
       return;
     }
     case "ready": {
@@ -148,7 +161,7 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
       if (participant) throw new HttpError(400, "React to each option instead.");
       const round = 2;
       requireStage(room, "tiebreak");
-      const { data: opt } = await db.from("options").select("id").eq("id", a.optionId).eq("room_id", room.id).maybeSingle();
+      const { data: opt } = await db.from("options").select("id").eq("id", a.optionId).eq("room_id", room.id).eq("round", room.round).maybeSingle();
       if (!opt) throw new HttpError(400, "That option isn't in this room.");
       await db.from("picks").upsert(
         { room_id: room.id, member_id: me.id, option_id: a.optionId, round, submitted_at: new Date().toISOString() },
@@ -165,6 +178,7 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
         .select("id")
         .eq("room_id", room.id)
         .eq("kind", "recommend")
+        .eq("round", room.round)
         .order("created_at", { ascending: false })
         .limit(1)
         .single();
@@ -177,11 +191,11 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
       return;
     }
     case "invite": {
-      if (room.stage === "done") throw new HttpError(409, "This decision is already made.");
+      // Anyone can be added at any point, even after a decision (they join the next round).
+      // During a tiebreak, new people join as tiebreakers.
       if (!participant) throw new HttpError(403, "Tiebreakers can't invite.");
       const role = room.stage === "tiebreak" ? "tiebreaker" : "member";
-      const creatorAtStart = me.role === "creator" && room.stage === "problem";
-      if (role === "member" && room.add_policy === "nominate" && !creatorAtStart)
+      if (role === "member" && room.add_policy === "nominate" && me.role !== "creator")
         throw new HttpError(403, "This room adds people by nomination. Nominate them instead.");
       const inv = await createInvite(db, { roomId: room.id, invitedBy: me.id, email: a.email || null, name: a.name, role });
       return { invite: inv };
@@ -195,7 +209,7 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
     case "nominate": {
       if (room.add_policy !== "nominate") throw new HttpError(400, "This room lets people invite directly.");
       if (!participant) throw new HttpError(403, "Tiebreakers can't nominate.");
-      if (room.stage === "done" || room.stage === "tiebreak") throw new HttpError(409, "Too late to add people now.");
+      if (room.stage === "tiebreak") throw new HttpError(409, "Invite tiebreakers instead while the tiebreak is on.");
       const { data: nom, error } = await db
         .from("nominations")
         .insert({ room_id: room.id, nominated_by: me.id, name: a.name, email: a.email || null, reason: a.reason || null })

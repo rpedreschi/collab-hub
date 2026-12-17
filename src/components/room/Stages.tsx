@@ -14,9 +14,16 @@ const PRIVATE_NOTE = "🔒 Only you see what you write. Others only see the AI's
 
 /** "Step 2 of 3" for the main steps; compromise and tiebreak are extra rounds. */
 function stepLabel(s: RoomState, key: "problem" | "options" | "pick" | "discuss" | "extra"): string {
-  if (key === "extra") return "Extra round";
-  const steps = ["problem", ...(s.room.options_source === "ai_all" ? [] : ["options"]), "pick", "discuss"];
-  return `Step ${steps.indexOf(key) + 1} of ${steps.length}`;
+  const round = s.room.round > 1 ? `Round ${s.room.round} · ` : "";
+  if (key === "extra") return `${round}Extra round`;
+  const narrowing = s.room.round > 1 && s.outputs.round?.payload.mode === "narrow";
+  const steps = [
+    ...(narrowing ? [] : ["problem"]),
+    ...(s.room.options_source === "ai_all" ? [] : ["options"]),
+    "pick",
+    "discuss",
+  ];
+  return `${round}Step ${steps.indexOf(key) + 1} of ${steps.length}`;
 }
 
 function StepHeader({

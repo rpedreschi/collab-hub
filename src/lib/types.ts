@@ -89,6 +89,19 @@ export interface DiscussionPayload {
 
 export type ReactionValue = "love" | "fine" | "no";
 
+/** How a new round was started: narrowed from a shortlist, or started over. */
+export interface RoundPayload {
+  mode: "narrow" | "restart";
+  round: number;
+  question: string; // the sharper question for a narrowing round
+  segments: Segment[]; // why this shortlist, attributed
+  contributions: Contribution[];
+  shortlist: { id: string; text: string }[];
+  startedBy: string;
+  startedByName: string;
+  previousResult: RoomResult | null;
+}
+
 export interface NominationAdvicePayload {
   nominationId: string;
   recommendation: "add" | "skip";

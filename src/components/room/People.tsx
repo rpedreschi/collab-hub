@@ -20,10 +20,8 @@ export function People({ s, act, online }: { s: RoomState; act: Act; online: str
   const step = STEP_FOR[room.stage];
   const participant = me.role !== "tiebreaker";
   const canInviteDirect =
-    participant && room.stage !== "done" && room.stage !== "tiebreak" &&
-    (room.add_policy === "direct" || (me.role === "creator" && room.stage === "problem"));
-  const canNominate =
-    participant && room.add_policy === "nominate" && !["done", "tiebreak"].includes(room.stage);
+    participant && room.stage !== "tiebreak" && (room.add_policy === "direct" || me.role === "creator");
+  const canNominate = participant && room.add_policy === "nominate" && me.role !== "creator" && room.stage !== "tiebreak";
   const groupLink = s.invites.find((i) => i.role === "member" && !i.email && !i.name && i.status === "pending");
 
   return (

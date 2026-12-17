@@ -188,5 +188,35 @@ describe("full decision flow", () => {
     expect(s.room.result.method).toBe("ai_final_call");
     expect(s.outputs.final.payload.contributions.length).toBeGreaterThanOrEqual(2);
     expect(s.room.result.optionId).toBeTruthy();
-  }, 300000);
+    const decided = s.room.result.optionId as string;
+
+    // Not there yet: Andy narrows to a shortlist -> round 2 with fresh, sharper options
+    await expect(tess.act({ type: "narrow", optionIds: [decided] })).rejects.toThrow(/403/); // tiebreakers can't
+    await andy.act({ type: "narrow", optionIds: [decided, opts[0].id] });
+    s = await waitForStage(rachel, "options");
+    expect(s.room.round).toBe(2);
+    expect(s.room.result).toBeNull();
+    expect(s.outputs.round.payload.mode).toBe("narrow");
+    expect(s.outputs.round.payload.question).toBeTruthy();
+    expect(s.outputs.round.payload.shortlist).toHaveLength(2);
+    expect(s.outputs.problem).toBeTruthy(); // the problem carries over
+    expect(s.history).toHaveLength(1);
+    expect(s.history[0].result.optionId).toBe(decided);
+    expect(s.options).toHaveLength(0);
+    await rachel.act({ type: "submit_options", texts: [] });
+    await andy.act({ type: "submit_options", texts: [] });
+    s = await waitForStage(andy, "pick");
+    expect(s.options.length).toBeGreaterThan(0);
+    expect(s.options.some((o: { id: string }) => opts.some((p) => p.id === o.id))).toBe(false); // new options
+    expect(s.reactions).toHaveLength(0);
+    expect(Object.keys(s.mine.reactions)).toHaveLength(0);
+
+    // Or go back to the very beginning
+    await rachel.act({ type: "restart" });
+    s = await waitForStage(andy, "problem");
+    expect(s.room.round).toBe(3);
+    expect(s.mine.problem).toBeNull();
+    expect(s.outputs.problem).toBeUndefined();
+    expect(s.history).toHaveLength(2);
+  }, 400000);
 });

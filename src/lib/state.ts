@@ -7,6 +7,7 @@ import type {
   ProblemPayload,
   RecommendPayload,
   RoomResult,
+  RoundPayload,
   NominationAdvicePayload,
   ReactionValue,
 } from "@/lib/types";
@@ -32,7 +33,16 @@ export interface RoomState {
     recommend?: { id: string; payload: RecommendPayload };
     final?: { id: string; payload: RecommendPayload };
     discussion?: { id: string; payload: DiscussionPayload };
+    round?: { id: string; payload: RoundPayload };
   };
+  /** Earlier rounds, oldest first: how each one started and how it ended. */
+  history: {
+    round: number;
+    problem?: ProblemPayload;
+    start?: RoundPayload;
+    result: RoomResult | null;
+    options: { id: string; text: string }[];
+  }[];
   options: { id: string; text: string; detail: string | null; source: string; merged_from: string[] }[];
   mine: { problem: string | null; options: string[]; picks: Record<number, string>; reactions: Record<string, ReactionValue> };
   picks: { member_id: string; option_id: string; round: number }[]; // only revealed ones (RLS)
@@ -64,8 +74,8 @@ export async function loadRoomState(
     await Promise.all([
       supabase.from("members").select("*").eq("room_id", roomId).order("joined_at"),
       supabase.from("submissions").select("member_id, step").eq("room_id", roomId),
-      supabase.from("ai_outputs").select("id, kind, payload, created_at").eq("room_id", roomId).order("created_at"),
-      supabase.from("options").select("id, text, detail, source, merged_from").eq("room_id", roomId).order("position"),
+      supabase.from("ai_outputs").select("id, kind, payload, created_at, round").eq("room_id", roomId).order("created_at"),
+      supabase.from("options").select("id, text, detail, source, merged_from, round").eq("room_id", roomId).order("position"),
       supabase.from("problem_entries").select("member_id, text").eq("room_id", roomId),
       supabase.from("option_submissions").select("member_id, text").eq("room_id", roomId).order("created_at"),
       supabase.from("picks").select("member_id, option_id, round").eq("room_id", roomId),
@@ -73,7 +83,7 @@ export async function loadRoomState(
       supabase.from("nominations").select("*").eq("room_id", roomId).order("created_at"),
       supabase.from("nomination_votes").select("nomination_id, member_id, approve"),
       supabase.from("reactions").select("member_id, option_id, value").eq("room_id", roomId),
-      supabase.from("comments").select("id, member_id, text, created_at").eq("room_id", roomId).order("created_at"),
+      supabase.from("comments").select("id, member_id, text, created_at").eq("room_id", roomId).eq("round", room.round).order("created_at"),
     ]);
 
   const memberRows = (members.data ?? []) as MemberRow[];
@@ -83,11 +93,35 @@ export async function loadRoomState(
   const submitted: Record<string, string[]> = {};
   for (const s of subs.data ?? []) (submitted[s.step] ??= []).push(s.member_id);
 
+  // Current round's outputs. The problem carries over from earlier rounds
+  // unless the group started over (then the new round has its own).
   const out: RoomState["outputs"] = {};
   for (const o of outputs.data ?? []) {
-    if (o.kind in { problem: 1, options: 1, recommend: 1, final: 1, discussion: 1 })
+    const perRound = o.kind !== "problem";
+    if (o.kind in { problem: 1, options: 1, recommend: 1, final: 1, discussion: 1, round: 1 } && (perRound ? o.round === room.round : o.round <= room.round))
       (out as Record<string, unknown>)[o.kind] = { id: o.id, payload: o.payload };
   }
+  const restarted = (outputs.data ?? []).some((o) => o.kind === "round" && o.round === room.round && (o.payload as RoundPayload).mode === "restart");
+  if (restarted && !(outputs.data ?? []).some((o) => o.kind === "problem" && o.round === room.round)) delete out.problem;
+
+  // Earlier rounds. A round's result is recorded on the round that followed it
+  // (when it was decided), or it ended undecided.
+  const history: RoomState["history"] = [];
+  const allOptions = options.data ?? [];
+  for (let n = 1; n < room.round; n++) {
+    const start = (outputs.data ?? []).find((o) => o.kind === "round" && o.round === n)?.payload as RoundPayload | undefined;
+    const nextStart = (outputs.data ?? []).find((o) => o.kind === "round" && o.round === n + 1)?.payload as RoundPayload | undefined;
+    const problemOut = [...(outputs.data ?? [])].reverse().find((o) => o.kind === "problem" && o.round <= n);
+    history.push({
+      round: n,
+      problem: problemOut?.payload as ProblemPayload | undefined,
+      start,
+      result: nextStart?.previousResult ?? null,
+      options: allOptions.filter((o) => o.round === n).map((o) => ({ id: o.id, text: o.text })),
+    });
+  }
+  const currentOptions = allOptions.filter((o) => o.round === room.round);
+  const currentIds = new Set(currentOptions.map((o) => o.id));
 
   const rec = out.recommend;
   let compromiseResponses: RoomState["compromiseResponses"] = [];
@@ -119,17 +153,18 @@ export async function loadRoomState(
     submitted,
     waitingOnMe: !!step && !(submitted[step] ?? []).includes(me.id) && !room.busy,
     outputs: out,
-    options: options.data ?? [],
+    history,
+    options: currentOptions.map(({ id, text, detail, source, merged_from }) => ({ id, text, detail, source, merged_from })),
     mine: {
       problem: (problem.data ?? []).find((p) => p.member_id === me.id)?.text ?? null,
       options: (optSubs.data ?? []).filter((o) => o.member_id === me.id).map((o) => o.text),
       picks: myPicks,
       reactions: Object.fromEntries(
-        (reactions.data ?? []).filter((r) => r.member_id === me.id).map((r) => [r.option_id, r.value]),
+        (reactions.data ?? []).filter((r) => r.member_id === me.id && currentIds.has(r.option_id)).map((r) => [r.option_id, r.value]),
       ),
     },
     picks: picks.data ?? [],
-    reactions: reactions.data ?? [],
+    reactions: (reactions.data ?? []).filter((r) => currentIds.has(r.option_id)),
     comments: comments.data ?? [],
     compromiseResponses,
     invites: inviteRows,

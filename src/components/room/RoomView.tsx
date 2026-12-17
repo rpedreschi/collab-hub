@@ -4,6 +4,7 @@ import { useSearchParams } from "next/navigation";
 import { STAGES } from "@/lib/types";
 import { useRoom } from "./useRoom";
 import { ProblemStage, OptionsStage, ReactStage, DiscussStage, CompromiseStage, TiebreakStage, ResultStage, SharedProblem } from "./Stages";
+import { AnotherRound, RoundBanner, RoundHistory } from "./Rounds";
 import { People } from "./People";
 
 function useNow(ms = 30000) {
@@ -125,6 +126,8 @@ export function RoomView({ roomId }: { roomId: string }) {
       )}
       {actErr && <div className="rounded-xl bg-red-50 p-3 text-sm text-red-800">{actErr}</div>}
 
+      {(room.stage === "problem" || room.stage === "options" || room.stage === "pick") && <RoundBanner s={s} />}
+
       {room.stage === "problem" && <ProblemStage s={s} act={act} noteTyping={r.noteTyping} />}
       {room.stage === "options" && <OptionsStage s={s} act={act} noteTyping={r.noteTyping} />}
       {room.stage === "pick" && <ReactStage s={s} act={act} />}
@@ -132,10 +135,13 @@ export function RoomView({ roomId }: { roomId: string }) {
       {room.stage === "compromise" && <CompromiseStage s={s} act={act} />}
       {room.stage === "tiebreak" && <TiebreakStage s={s} act={act} />}
       {room.stage === "done" && <ResultStage s={s} />}
+      {(room.stage === "discuss" || room.stage === "done") && !room.busy && <AnotherRound s={s} act={act} />}
 
       {room.stage !== "problem" && room.stage !== "options" && room.stage !== "done" && s.outputs.problem && (
         <SharedProblem s={s} collapsed />
       )}
+
+      <RoundHistory s={s} />
 
       <People s={s} act={act} online={r.online} />
 

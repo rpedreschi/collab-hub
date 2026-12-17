@@ -195,6 +195,8 @@ export async function buildOptions(args: {
   members: MemberRef[];
   memberOptions: { member: MemberRef; text: string }[];
   mode: "fill" | "ai_all";
+  /** Set for a narrowing round: the sharper question and the shortlist carried forward. */
+  round?: { question: string; shortlist: string[] };
 }): Promise<{
   options: { text: string; detail: string; source: string; mergedFrom: string[] }[];
   contributions: Contribution[];
@@ -227,6 +229,11 @@ export async function buildOptions(args: {
     };
   }
 
+  const roundPart = args.round
+    ? `This is a narrowing round. The group shortlisted: ${JSON.stringify(args.round.shortlist)}.
+The question for this round: ${JSON.stringify(args.round.question)}
+Every option must fit inside the shortlist. Turn broad shortlisted items into specific choices within them; keep shortlisted items that are already specific.`
+    : "";
   const memberPart =
     args.mode === "ai_all"
       ? "The group asked the AI to create all the options. There are no member options."
@@ -245,6 +252,7 @@ Task: build the final list of options for the group to pick from.
 - Every member gets a contribution entry: which of their options made it in (and what was merged), with a one-sentence "kept" note.`,
     `Shared problem statement: ${JSON.stringify(args.statement)}
 Members: ${JSON.stringify(a.roster)}
+${roundPart}
 ${memberPart}`,
   );
 
@@ -403,6 +411,55 @@ ${JSON.stringify(args.reactions.filter((r) => a.toAlias.has(r.memberId)).map((r)
     segments: mapSegments(out.segments, a),
     agree: out.agree.map((k) => optFromKey.get(k.trim())).filter(Boolean) as string[],
     question: a.names(out.question.trim()),
+    contributions: mapContributions(out.contributions, a, args.members),
+  };
+}
+
+// ---------------------------------------------------------------- next round
+
+const RoundSchema = z.object({
+  question: z.string().describe("One short, concrete question for the next round"),
+  segments: z.array(SegmentSchema).describe("1 to 3 short sentences on why this shortlist, tagged with the members it reflects"),
+  contributions: z.array(ContributionSchema),
+});
+
+/** Frame a narrowing round: what the group agreed on and the sharper question to answer next. */
+export async function frameRound(args: {
+  statement: string;
+  members: MemberRef[];
+  shortlist: { id: string; text: string; detail?: string | null }[];
+  reactions: { memberId: string; optionId: string; value: "love" | "fine" | "no" }[];
+  comments: { memberId: string; text: string }[];
+}): Promise<{ question: string; segments: Segment[]; contributions: Contribution[] }> {
+  const a = aliasMap(args.members);
+  if (aiStubbed()) {
+    return {
+      question: `(stub) Which specific version of ${args.shortlist.map((o) => o.text).join(" or ")}?`,
+      segments: [{ text: "(stub) You narrowed it down to this shortlist.", memberIds: args.members.map((m) => m.id) }],
+      contributions: args.members.map((m) => ({ memberId: m.id, points: [], kept: "Stub mode." })),
+    };
+  }
+  const short = new Set(args.shortlist.map((o) => o.id));
+  const out = await callClaude(
+    RoundSchema,
+    `${DATA_RULES}
+
+Task: the group wants another round to narrow things down. They carried a shortlist forward.
+- Write ONE short, concrete question that turns the shortlist into an actual choice (for example which specific place, film, date or model). Build on what they said.
+- In 1 to 3 short sentences, say why these made the shortlist, tagged with the members they reflect.
+- Every member gets a contribution entry with a "kept" note.`,
+    `Shared problem statement: ${JSON.stringify(args.statement)}
+Members: ${JSON.stringify(a.roster)}
+Shortlist:
+${data(args.shortlist.map((o) => ({ text: o.text, detail: o.detail ?? "" })))}
+Reactions to the shortlist:
+${JSON.stringify(args.reactions.filter((r) => short.has(r.optionId) && a.toAlias.has(r.memberId)).map((r) => ({ member: a.toAlias.get(r.memberId), option: args.shortlist.find((o) => o.id === r.optionId)?.text, reaction: r.value })))}
+Discussion:
+${data(args.comments.filter((c) => a.toAlias.has(c.memberId)).map((c) => ({ member: a.toAlias.get(c.memberId), said: c.text })))}`,
+  );
+  return {
+    question: a.names(out.question.trim()),
+    segments: mapSegments(out.segments, a),
     contributions: mapContributions(out.contributions, a, args.members),
   };
 }
