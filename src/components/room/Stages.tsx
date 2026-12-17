@@ -13,12 +13,15 @@ const PRIVATE_NOTE = "🔒 Only you see what you write. Others only see the AI's
 // ---------------------------------------------------------------- shared bits
 
 /** "Step 2 of 3" for the main steps; compromise and tiebreak are extra rounds. */
-function stepLabel(s: RoomState, key: "problem" | "options" | "pick" | "discuss" | "extra"): string {
+function stepLabel(s: RoomState, key: "problem" | "parts" | "options" | "pick" | "discuss" | "extra"): string {
   const round = s.room.round > 1 ? `Round ${s.room.round} · ` : "";
   if (key === "extra") return `${round}Extra round`;
   const narrowing = s.room.round > 1 && s.outputs.round?.payload.mode === "narrow";
+  // The "agree on" step happens unless the decision turned out to have no parts.
+  const hasParts = !narrowing && (s.room.stage === "problem" || !!s.outputs.parts);
   const steps = [
     ...(narrowing ? [] : ["problem"]),
+    ...(hasParts ? ["parts"] : []),
     ...(s.room.options_source === "ai_all" ? [] : ["options"]),
     "pick",
     "discuss",
@@ -26,7 +29,7 @@ function stepLabel(s: RoomState, key: "problem" | "options" | "pick" | "discuss"
   return `${round}Step ${steps.indexOf(key) + 1} of ${steps.length}`;
 }
 
-function StepHeader({
+export function StepHeader({
   s,
   step,
   title,
@@ -46,7 +49,7 @@ function StepHeader({
   );
 }
 
-function NextUp({ children }: { children: React.ReactNode }) {
+export function NextUp({ children }: { children: React.ReactNode }) {
   return <p className="text-xs text-stone-500">Next: {children}</p>;
 }
 
@@ -365,7 +368,7 @@ const REACTIONS: { value: ReactionValue; emoji: string; label: string }[] = [
   { value: "fine", emoji: "👌", label: "Fine" },
   { value: "no", emoji: "👎", label: "No" },
 ];
-const EMOJI: Record<ReactionValue, string> = { love: "👍", fine: "👌", no: "👎" };
+export const EMOJI: Record<ReactionValue, string> = { love: "👍", fine: "👌", no: "👎" };
 
 /** Everyone's reactions to one option, once revealed. */
 function ReactionChips({ s, optionId }: { s: RoomState; optionId: string }) {
@@ -394,7 +397,7 @@ function ReactionChips({ s, optionId }: { s: RoomState; optionId: string }) {
 }
 
 /** Love / Fine / No buttons. Saves on tap. */
-function ReactButtons({
+export function ReactButtons({
   value,
   onChange,
   disabled,

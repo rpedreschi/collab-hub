@@ -77,11 +77,12 @@ class Person {
   }
 }
 
-async function waitForStage(p: Person, stage: string, ms = 90000) {
+async function waitForStage(p: Person, stage: string | string[], ms = 90000) {
   const end = Date.now() + ms;
+  const want = Array.isArray(stage) ? stage : [stage];
   for (;;) {
     const s = await p.state();
-    if (s.room.stage === stage && !s.room.busy) return s;
+    if (want.includes(s.room.stage) && !s.room.busy) return s;
     if (s.room.last_error) throw new Error(`AI step failed: ${s.room.last_error}`);
     if (Date.now() > end) throw new Error(`timed out waiting for ${stage}, at ${s.room.stage}`);
     await new Promise((r) => setTimeout(r, 1000));
@@ -141,10 +142,26 @@ describe("full decision flow", () => {
     const andyAsked = await andy.act({ type: "submit_problem", text: "I want spicy food and I'm starving, so close by." });
     if (andyAsked.followups?.length) await andy.act({ type: "answer_followups", answers: [] }); // skip
 
-    s = await waitForStage(andy, "options");
+    s = await waitForStage(andy, ["parts", "options"]);
     expect(s.outputs.problem.payload.segments.length).toBeGreaterThan(0);
     expect(s.outputs.problem.payload.contributions).toHaveLength(2);
     expect(JSON.stringify(s)).not.toContain("Somewhere quiet"); // raw text never shared
+
+    // What do we need to agree on? (the AI may decide a decision has no parts)
+    if (s.room.stage === "parts") {
+      const parts = s.outputs.parts.payload.parts as { id: string; choices: { id: string }[] }[];
+      expect(parts.length).toBeGreaterThan(0);
+      const first = parts[0].choices[0].id;
+      for (const part of parts)
+        for (const c of part.choices) await rachel.act({ type: "react_part", choiceId: c.id, value: c.id === first ? "love" : "fine" });
+      const hidden = await andy.state();
+      expect(hidden.partReactions).toHaveLength(0); // Rachel's reactions hidden until everyone is done
+      for (const part of parts)
+        for (const c of part.choices) await andy.act({ type: "react_part", choiceId: c.id, value: "fine" });
+      s = await waitForStage(andy, "options");
+      expect(s.partReactions.length).toBeGreaterThan(0); // revealed together
+      expect(s.outputs.agreed.payload.parts[0]).toMatchObject({ status: "agreed", kept: [{ id: first }] });
+    }
 
     // Options
     await rachel.act({ type: "submit_options", texts: ["Quiet Italian bistro"] });

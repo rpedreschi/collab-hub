@@ -5,6 +5,7 @@ import { STAGES } from "@/lib/types";
 import { useRoom } from "./useRoom";
 import { ProblemStage, OptionsStage, ReactStage, DiscussStage, CompromiseStage, TiebreakStage, ResultStage, SharedProblem } from "./Stages";
 import { AnotherRound, RoundBanner, RoundHistory } from "./Rounds";
+import { AgreedSummary, PartsStage } from "./Parts";
 import { People } from "./People";
 
 function useNow(ms = 30000) {
@@ -50,10 +51,11 @@ export function RoomView({ roomId }: { roomId: string }) {
     (x, i) => !((x.key === "compromise" || x.key === "tiebreak") && i > reached && room.stage !== "done") &&
       !(room.stage === "done" && (x.key === "compromise" || x.key === "tiebreak") && !s.outputs.recommend),
   ).filter((x) => !(x.key === "tiebreak" && room.stage === "done" && !s.outputs.final && room.result?.method !== "tiebreak_majority" && room.result?.method !== "tiebreak_unanimous"))
-   .filter((x) => !(x.key === "options" && room.options_source === "ai_all"));
+   .filter((x) => !(x.key === "options" && room.options_source === "ai_all"))
+   .filter((x) => !(x.key === "parts" && room.stage !== "problem" && !s.outputs.parts));
 
   const participants = s.members.filter((m) => (room.stage === "tiebreak" ? true : m.role !== "tiebreaker"));
-  const stepKey: Record<string, string> = { problem: "problem", options: "options", pick: "react", discuss: "discuss_ready", compromise: "compromise" };
+  const stepKey: Record<string, string> = { problem: "problem", parts: "parts", options: "options", pick: "react", discuss: "discuss_ready", compromise: "compromise" };
   const step = stepKey[room.stage];
   const doneCount = step ? (s.submitted[step] ?? []).length : 0;
   const typingNames = r.typing.map((id) => s.members.find((m) => m.id === id)?.display_name).filter(Boolean);
@@ -129,6 +131,8 @@ export function RoomView({ roomId }: { roomId: string }) {
       {(room.stage === "problem" || room.stage === "options" || room.stage === "pick") && <RoundBanner s={s} />}
 
       {room.stage === "problem" && <ProblemStage s={s} act={act} noteTyping={r.noteTyping} />}
+      {room.stage === "parts" && <PartsStage s={s} act={act} />}
+      {["options", "pick", "discuss", "compromise", "tiebreak", "done"].includes(room.stage) && <AgreedSummary s={s} />}
       {room.stage === "options" && <OptionsStage s={s} act={act} noteTyping={r.noteTyping} />}
       {room.stage === "pick" && <ReactStage s={s} act={act} />}
       {room.stage === "discuss" && <DiscussStage s={s} act={act} />}

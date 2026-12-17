@@ -1,4 +1,4 @@
-export type Stage = "problem" | "options" | "pick" | "discuss" | "compromise" | "tiebreak" | "done";
+export type Stage = "problem" | "parts" | "options" | "pick" | "discuss" | "compromise" | "tiebreak" | "done";
 export type Mode = "live" | "async";
 export type AddPolicy = "direct" | "nominate";
 export type OptionsSource = "fill" | "ai_all";
@@ -6,6 +6,7 @@ export type Role = "creator" | "member" | "tiebreaker";
 
 export const STAGES: { key: Stage; label: string }[] = [
   { key: "problem", label: "Problem" },
+  { key: "parts", label: "Agree on" },
   { key: "options", label: "Options" },
   { key: "pick", label: "React" },
   { key: "discuss", label: "Discuss" },
@@ -100,6 +101,29 @@ export interface RoundPayload {
   startedBy: string;
   startedByName: string;
   previousResult: RoomResult | null;
+}
+
+/** "What do we need to agree on?": the parts of a decision, each with a few choices. */
+export interface Part {
+  id: string; // P1, P2...
+  question: string; // "Which area?"
+  choices: { id: string; text: string }[]; // ids like P1C1
+  memberIds: string[]; // whose input raised this part
+}
+export interface PartsPayload {
+  parts: Part[];
+  contributions: Contribution[];
+}
+
+/** What the group settled for each part, computed from everyone's reactions. */
+export interface AgreedPart {
+  partId: string;
+  question: string;
+  status: "agreed" | "either" | "open";
+  kept: { id: string; text: string }[];
+}
+export interface AgreedPayload {
+  parts: AgreedPart[];
 }
 
 export interface NominationAdvicePayload {

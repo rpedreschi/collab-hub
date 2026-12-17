@@ -8,6 +8,8 @@ import type {
   RecommendPayload,
   RoomResult,
   RoundPayload,
+  AgreedPayload,
+  PartsPayload,
   NominationAdvicePayload,
   ReactionValue,
 } from "@/lib/types";
@@ -22,6 +24,7 @@ export interface RoomState {
     result: RoomResult | null;
     use_case: string;
     picks_revealed_at: string | null;
+    parts_revealed_at: string | null;
   };
   me: MemberRow;
   members: Pick<MemberRow, "id" | "display_name" | "role" | "color" | "joined_at">[];
@@ -34,7 +37,11 @@ export interface RoomState {
     final?: { id: string; payload: RecommendPayload };
     discussion?: { id: string; payload: DiscussionPayload };
     round?: { id: string; payload: RoundPayload };
+    parts?: { id: string; payload: PartsPayload };
+    agreed?: { id: string; payload: AgreedPayload };
   };
+  /** This round's part reactions: mine, plus everyone's once revealed. */
+  partReactions: { member_id: string; choice_id: string; value: ReactionValue }[];
   /** Earlier rounds, oldest first: how each one started and how it ended. */
   history: {
     round: number;
@@ -48,7 +55,8 @@ export interface RoomState {
     problem: string | null;
     /** Private AI follow-up questions on my entry, and whether I still owe answers. */
     followups: { question: string; answer: string | null }[];
-    followupsPending: boolean; options: string[]; picks: Record<number, string>; reactions: Record<string, ReactionValue> };
+    followupsPending: boolean;
+    partReactions: Record<string, ReactionValue>; options: string[]; picks: Record<number, string>; reactions: Record<string, ReactionValue> };
   picks: { member_id: string; option_id: string; round: number }[]; // only revealed ones (RLS)
   reactions: { member_id: string; option_id: string; value: ReactionValue }[]; // own + revealed (RLS)
   comments: { id: string; member_id: string; text: string; created_at: string }[];
@@ -74,7 +82,7 @@ export async function loadRoomState(
   const { data: room } = await supabase.from("rooms").select("*").eq("id", roomId).maybeSingle();
   if (!room) return null; // not a member (RLS) or doesn't exist
 
-  const [members, subs, outputs, options, problem, optSubs, picks, invites, noms, votes, reactions, comments] =
+  const [members, subs, outputs, options, problem, optSubs, picks, invites, noms, votes, reactions, comments, partRx] =
     await Promise.all([
       supabase.from("members").select("*").eq("room_id", roomId).order("joined_at"),
       supabase.from("submissions").select("member_id, step").eq("room_id", roomId),
@@ -88,6 +96,7 @@ export async function loadRoomState(
       supabase.from("nomination_votes").select("nomination_id, member_id, approve"),
       supabase.from("reactions").select("member_id, option_id, value").eq("room_id", roomId),
       supabase.from("comments").select("id, member_id, text, created_at").eq("room_id", roomId).eq("round", room.round).order("created_at"),
+      supabase.from("part_reactions").select("member_id, choice_id, value").eq("room_id", roomId).eq("round", room.round),
     ]);
 
   const memberRows = (members.data ?? []) as MemberRow[];
@@ -102,7 +111,7 @@ export async function loadRoomState(
   const out: RoomState["outputs"] = {};
   for (const o of outputs.data ?? []) {
     const perRound = o.kind !== "problem";
-    if (o.kind in { problem: 1, options: 1, recommend: 1, final: 1, discussion: 1, round: 1 } && (perRound ? o.round === room.round : o.round <= room.round))
+    if (o.kind in { problem: 1, options: 1, recommend: 1, final: 1, discussion: 1, round: 1, parts: 1, agreed: 1 } && (perRound ? o.round === room.round : o.round <= room.round))
       (out as Record<string, unknown>)[o.kind] = { id: o.id, payload: o.payload };
   }
   const restarted = (outputs.data ?? []).some((o) => o.kind === "round" && o.round === room.round && (o.payload as RoundPayload).mode === "restart");
@@ -164,6 +173,9 @@ export async function loadRoomState(
       problem: myEntry?.text ?? null,
       followups: myEntry?.followups ?? [],
       followupsPending: myEntry?.followup_status === "asked",
+      partReactions: Object.fromEntries(
+        (partRx.data ?? []).filter((r) => r.member_id === me.id).map((r) => [r.choice_id, r.value]),
+      ),
       options: (optSubs.data ?? []).filter((o) => o.member_id === me.id).map((o) => o.text),
       picks: myPicks,
       reactions: Object.fromEntries(
@@ -172,6 +184,7 @@ export async function loadRoomState(
     },
     picks: picks.data ?? [],
     reactions: (reactions.data ?? []).filter((r) => currentIds.has(r.option_id)),
+    partReactions: partRx.data ?? [],
     comments: comments.data ?? [],
     compromiseResponses,
     invites: inviteRows,

@@ -230,6 +230,8 @@ export async function buildOptions(args: {
   mode: "fill" | "ai_all";
   /** Set for a narrowing round: the sharper question and the shortlist carried forward. */
   round?: { question: string; shortlist: string[] };
+  /** What the group settled in "what do we need to agree on?". */
+  agreed?: { question: string; status: "agreed" | "either" | "open"; kept: string[] }[];
 }): Promise<{
   options: { text: string; detail: string; source: string; mergedFrom: string[] }[];
   contributions: Contribution[];
@@ -267,6 +269,18 @@ export async function buildOptions(args: {
 The question for this round: ${JSON.stringify(args.round.question)}
 Every option must fit inside the shortlist. Turn broad shortlisted items into specific choices within them; keep shortlisted items that are already specific.`
     : "";
+  const agreedPart = args.agreed?.length
+    ? `The group already settled these parts of the decision. Every option MUST fit them:
+${args.agreed
+  .map((p) =>
+    p.status === "agreed"
+      ? `- ${p.question} ${p.kept[0]}`
+      : p.status === "either"
+        ? `- ${p.question} any of: ${p.kept.join(", ")} (spread the options across these)`
+        : `- ${p.question} not settled (vary the options on this)`,
+  )
+  .join("\n")}`
+    : "";
   const memberPart =
     args.mode === "ai_all"
       ? "The group asked the AI to create all the options. There are no member options."
@@ -279,12 +293,14 @@ Every option must fit inside the shortlist. Turn broad shortlisted items into sp
     `${DATA_RULES}
 
 Task: build the final list of options for the group to pick from.
-- Keep every distinct member option. Merge near-duplicates into one option and list every proposer in "mergedFrom"; "source" is the first proposer.
+- Keep every distinct member option that is an actual choice. If a member wrote a preference or criterion rather than a choice (for example "local", "cheap", "somewhere quiet"), do not make it an option: apply it to the options instead and say so in their contribution.
+- Merge near-duplicates into one option and list every proposer in "mergedFrom"; "source" is the first proposer.
 - Then add ${aiRange} new options of your own with source "ai" and empty mergedFrom. AI options should help bridge the priorities in the problem statement.
 - Make your options concrete things the group could actually do or choose, not broad categories. If the problem statement lacks what you need to be specific (for example a location), say what is missing in the option's detail.
 - Every member gets a contribution entry: which of their options made it in (and what was merged), with a one-sentence "kept" note.`,
     `Shared problem statement: ${JSON.stringify(args.statement)}
 Members: ${JSON.stringify(a.roster)}
+${agreedPart}
 ${roundPart}
 ${memberPart}`,
   );
@@ -296,6 +312,67 @@ ${memberPart}`,
     return { text: o.text.trim(), detail: a.names(o.detail.trim()), source: src, mergedFrom: src === "ai" ? [] : mergedFrom };
   });
   return { options, contributions: mapContributions(out.contributions, a, args.members) };
+}
+
+// ---------------------------------------------------------------- parts
+
+const PartsSchema = z.object({
+  parts: z
+    .array(
+      z.object({
+        question: z.string().describe("Short question, e.g. 'Which area?'"),
+        choices: z.array(z.string()).describe("2 to 4 short, concrete choices"),
+        members: z.array(z.string()).describe("Aliases whose input raised this part"),
+      }),
+    )
+    .describe("0 to 4 parts"),
+  contributions: z.array(ContributionSchema),
+});
+
+/**
+ * Split the decision into the parts the group should settle before specific
+ * options make sense (area, type, budget, timing...). Zero parts when the
+ * decision is simple or already specific.
+ */
+export async function extractParts(args: {
+  title: string;
+  statement: string;
+  members: MemberRef[];
+}): Promise<{ parts: { question: string; choices: string[]; memberIds: string[] }[]; contributions: Contribution[] }> {
+  const a = aliasMap(args.members);
+  if (aiStubbed()) {
+    return {
+      parts: [
+        { question: "(stub) Which area?", choices: ["Nearby", "Downtown", "Across town"], memberIds: args.members.map((m) => m.id) },
+        { question: "(stub) Budget?", choices: ["$", "$$"], memberIds: [] },
+      ],
+      contributions: args.members.map((m) => ({ memberId: m.id, points: [], kept: "Stub mode." })),
+    };
+  }
+  const out = await callClaude(
+    PartsSchema,
+    `${DATA_RULES}
+
+Task: before suggesting specific options, find the parts of this decision the group should settle first, so the options can be concrete (for dinner: which area, what kind of food, price; for a trip: where, when, how long, budget).
+- Only include parts that actually change which specific options make sense, and that the group has NOT already settled in the problem statement. Use 0 parts if the decision is simple or already specific enough.
+- At most 4 parts. Each has 2 to 4 short, concrete choices grounded in what members said (real places, ranges, dates). No "any"/"no preference" choice: people can say "fine" to everything.
+- Tag each part with the members whose input raised it (empty if it is just needed to be specific).
+- Every member gets a contribution entry with a one-sentence "kept" note.`,
+    `Decision: ${JSON.stringify(args.title)}
+Shared problem statement: ${JSON.stringify(args.statement)}
+Members: ${JSON.stringify(a.roster)}`,
+  );
+  return {
+    parts: out.parts
+      .slice(0, 4)
+      .map((p) => ({
+        question: a.names(p.question.trim()),
+        choices: p.choices.map((c) => a.names(c.trim())).filter(Boolean).slice(0, 4),
+        memberIds: a.ids(p.members),
+      }))
+      .filter((p) => p.question && p.choices.length >= 2),
+    contributions: mapContributions(out.contributions, a, args.members),
+  };
 }
 
 // ---------------------------------------------------------------- 3 & 4. recommend / finalCall

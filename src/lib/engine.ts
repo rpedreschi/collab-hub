@@ -3,6 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
   buildOptions,
+  extractParts,
   finalCall,
   frameRound,
   mergeProblem,
@@ -11,6 +12,7 @@ import {
   type MemberRef,
 } from "@/lib/ai";
 import { entryWithFollowups, type Followup } from "@/lib/followups";
+import { agreeParts } from "@/lib/tally";
 import { favourites, tallyPicks, tallyReactions, type Reaction } from "@/lib/tally";
 import type {
   Contribution,
@@ -20,6 +22,8 @@ import type {
   ResolveMethod,
   RoomResult,
   RoundPayload,
+  AgreedPayload,
+  PartsPayload,
   Stage,
   StageLogEntry,
 } from "@/lib/types";
@@ -59,6 +63,8 @@ export function stepFor(stage: Stage, role: MemberRow["role"]): string | null {
   switch (stage) {
     case "problem":
       return "problem";
+    case "parts":
+      return "parts";
     case "options":
       return "options";
     case "pick":
@@ -234,22 +240,73 @@ async function fromProblem(ctx: Ctx, reason: StageLogEntry["reason"]) {
   const payload: ProblemPayload = { ...merged, missing: missingFor(ctx) };
   await saveOutput(db, room.id, "problem", payload, room.round);
 
-  if (room.options_source === "ai_all") {
-    await createOptions(ctx, merged.statement, []);
-    await moveTo(ctx, "pick", reason);
-  } else {
-    await moveTo(ctx, "options", reason);
+  // "What do we need to agree on?" If the decision has parts to settle first
+  // (area, type, budget...), do that before building specific options.
+  const found = await extractParts({
+    title: room.title,
+    statement: merged.statement,
+    members: ctx.members.filter(isParticipant).map(ref),
+  });
+  if (found.parts.length) {
+    const parts: PartsPayload = {
+      parts: found.parts.map((p, i) => ({
+        id: `P${i + 1}`,
+        question: p.question,
+        choices: p.choices.map((text, j) => ({ id: `P${i + 1}C${j + 1}`, text })),
+        memberIds: p.memberIds,
+      })),
+      contributions: found.contributions,
+    };
+    await saveOutput(db, room.id, "parts", parts, room.round);
+    await moveTo(ctx, "parts", reason, { parts_revealed_at: null });
+    return;
   }
+  await toOptions(ctx, merged.statement, reason);
+}
+
+/** After the problem (and parts): build options now (AI-only) or let people suggest some. */
+async function toOptions(ctx: Ctx, statement: string, reason: StageLogEntry["reason"], extra: Record<string, unknown> = {}) {
+  if (ctx.room.options_source === "ai_all") {
+    await createOptions(ctx, statement, []);
+    await moveTo(ctx, "pick", reason, extra);
+  } else {
+    await moveTo(ctx, "options", reason, extra);
+  }
+}
+
+/** Everyone has reacted to the parts: reveal, settle each part, move on to options. */
+async function fromParts(ctx: Ctx, reason: StageLogEntry["reason"]) {
+  const { db, room } = ctx;
+  const parts = (await latestOutput(db, room.id, "parts", room.round))?.payload as PartsPayload | undefined;
+  const { data: rx } = await db
+    .from("part_reactions")
+    .select("member_id, choice_id, value")
+    .eq("room_id", room.id)
+    .eq("round", room.round);
+  const participants = new Set(ctx.members.filter(isParticipant).map((m) => m.id));
+  const agreed: AgreedPayload = {
+    parts: agreeParts(
+      parts?.parts ?? [],
+      (rx ?? [])
+        .filter((r) => participants.has(r.member_id))
+        .map((r) => ({ memberId: r.member_id, choiceId: r.choice_id, value: r.value })),
+    ),
+  };
+  await saveOutput(db, room.id, "agreed", agreed, room.round);
+  const problem = (await latestOutput(db, room.id, "problem"))?.payload as ProblemPayload | undefined;
+  await toOptions(ctx, problem?.statement ?? room.title, reason, { parts_revealed_at: new Date().toISOString() });
 }
 
 async function createOptions(ctx: Ctx, statement: string, memberOptions: { member: MemberRef; text: string }[]) {
   const { db, room } = ctx;
   const framing = (await latestOutput(db, room.id, "round", room.round))?.payload as RoundPayload | undefined;
+  const agreed = (await latestOutput(db, room.id, "agreed", room.round))?.payload as AgreedPayload | undefined;
   const built = await buildOptions({
     statement,
     members: ctx.members.filter(isParticipant).map(ref),
     memberOptions,
     mode: room.options_source,
+    agreed: agreed?.parts.map((p) => ({ question: p.question, status: p.status, kept: p.kept.map((c) => c.text) })),
     round:
       framing?.mode === "narrow"
         ? { question: framing.question, shortlist: framing.shortlist.map((o) => o.text) }
@@ -449,6 +506,7 @@ export async function startRound(
         round: next,
         result: null,
         picks_revealed_at: null,
+        parts_revealed_at: null,
         tiebreak_revealed_at: null,
       });
       return;
@@ -491,6 +549,7 @@ export async function startRound(
       round: next,
       result: null,
       picks_revealed_at: null,
+      parts_revealed_at: null,
       tiebreak_revealed_at: null,
     });
   } catch (err) {
@@ -526,6 +585,9 @@ export async function advance(roomId: string, opts: { force?: boolean } = {}): P
     switch (room.stage) {
       case "problem":
         await fromProblem(ctx, r.reason);
+        break;
+      case "parts":
+        await fromParts(ctx, r.reason);
         break;
       case "options":
         await fromOptions(ctx, r.reason);

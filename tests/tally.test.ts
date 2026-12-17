@@ -53,6 +53,7 @@ describe("tallyReactions", () => {
 });
 
 import { entryWithFollowups } from "../src/lib/followups";
+import { agreeParts } from "../src/lib/tally";
 
 describe("entryWithFollowups", () => {
   it("adds only answered follow-ups", () => {
@@ -63,5 +64,33 @@ describe("entryWithFollowups", () => {
     ]);
     expect(t).toContain("Q: Where?\nA: Downtown");
     expect(t).not.toContain("Budget?");
+  });
+});
+
+describe("agreeParts", () => {
+  const parts = [
+    { id: "P1", question: "Which area?", choices: [{ id: "P1C1", text: "Oakland" }, { id: "P1C2", text: "SF" }, { id: "P1C3", text: "Berkeley" }] },
+    { id: "P2", question: "Price?", choices: [{ id: "P2C1", text: "$" }, { id: "P2C2", text: "$$" }] },
+  ];
+  const r = (memberId: string, choiceId: string, value: "love" | "fine" | "no") => ({ memberId, choiceId, value });
+
+  it("agrees on the best liked choice nobody vetoed", () => {
+    const out = agreeParts(parts, [
+      r("a", "P1C1", "love"), r("b", "P1C1", "fine"),
+      r("a", "P1C2", "love"), r("b", "P1C2", "no"),
+      r("a", "P1C3", "fine"), r("b", "P1C3", "fine"),
+    ]);
+    expect(out[0].status).toBe("agreed");
+    expect(out[0].kept.map((c) => c.text)).toEqual(["Oakland"]);
+  });
+
+  it("keeps ties as 'either', and all-vetoed as 'open'", () => {
+    const out = agreeParts(parts, [
+      r("a", "P1C1", "fine"), r("a", "P1C2", "fine"), r("a", "P1C3", "no"),
+      r("a", "P2C1", "no"), r("b", "P2C2", "no"),
+    ]);
+    expect(out[0].status).toBe("either");
+    expect(out[0].kept.map((c) => c.text)).toEqual(["Oakland", "SF"]);
+    expect(out[1]).toMatchObject({ status: "open", kept: [] });
   });
 });

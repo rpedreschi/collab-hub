@@ -15,6 +15,7 @@ const TABLES_WITH_ROOM_ID = [
   "nominations",
   "compromise_responses",
   "reactions",
+  "part_reactions",
   "comments",
 ];
 

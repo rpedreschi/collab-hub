@@ -73,3 +73,37 @@ export function favourites(reactions: Reaction[]): Map<string, string> {
   for (const r of reactions) if (r.value === "love") loves.set(r.memberId, [...(loves.get(r.memberId) ?? []), r.optionId]);
   return new Map([...loves].filter(([, ids]) => ids.length === 1).map(([m, ids]) => [m, ids[0]]));
 }
+
+// ---------------------------------------------------------------- parts
+
+export interface PartReaction {
+  memberId: string;
+  choiceId: string;
+  value: ReactionValue;
+}
+
+/**
+ * Settle each part from everyone's reactions. Choices anyone said no to are
+ * out. Of the rest, keep the best liked (love 2, fine 1); keep all tied ones.
+ * One left: "agreed". Several: "either". None (all vetoed, or no choices): "open".
+ */
+export function agreeParts(
+  parts: { id: string; question: string; choices: { id: string; text: string }[] }[],
+  reactions: PartReaction[],
+): { partId: string; question: string; status: "agreed" | "either" | "open"; kept: { id: string; text: string }[] }[] {
+  return parts.map((p) => {
+    const scored = p.choices.map((c) => {
+      const rs = reactions.filter((r) => r.choiceId === c.id);
+      return {
+        choice: c,
+        vetoed: rs.some((r) => r.value === "no"),
+        score: rs.reduce((n, r) => n + (r.value === "love" ? 2 : r.value === "fine" ? 1 : 0), 0),
+      };
+    });
+    const alive = scored.filter((x) => !x.vetoed);
+    if (!alive.length) return { partId: p.id, question: p.question, status: "open" as const, kept: [] };
+    const best = Math.max(...alive.map((x) => x.score));
+    const kept = alive.filter((x) => x.score === best).map((x) => x.choice);
+    return { partId: p.id, question: p.question, status: kept.length === 1 ? ("agreed" as const) : ("either" as const), kept };
+  });
+}

@@ -7,7 +7,7 @@ import { advance, isParticipant, RoundError, startRound, type MemberRow, type Ro
 import { createInvite } from "@/lib/invites";
 import { followupQuestions, nominationAdvice } from "@/lib/ai";
 import type { Followup } from "@/lib/followups";
-import type { ProblemPayload } from "@/lib/types";
+import type { PartsPayload, ProblemPayload } from "@/lib/types";
 
 export const maxDuration = 120; // AI steps run in after() on this function
 
@@ -40,6 +40,7 @@ const Action = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ready"), ready: z.boolean() }),
   z.object({ type: z.literal("narrow"), optionIds: z.array(z.string().uuid()).min(1).max(20) }),
   z.object({ type: z.literal("restart") }),
+  z.object({ type: z.literal("react_part"), choiceId: z.string().max(20), value: z.enum(["love", "fine", "no"]) }),
   z.object({ type: z.literal("answer_followups"), answers: z.array(z.string().max(500)).max(2) }),
   z.object({ type: z.literal("respond_compromise"), accept: z.boolean() }),
   z.object({ type: z.literal("invite"), email: z.string().email().optional().or(z.literal("")), name: z.string().max(60).optional() }),
@@ -167,13 +168,41 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
         { room_id: room.id, member_id: me.id, option_id: a.optionId, value: a.value, updated_at: new Date().toISOString() },
         { onConflict: "room_id,member_id,option_id" },
       );
-      // Done reacting once every option has a reaction.
+      // Done reacting once every option in this round has a reaction.
       const { count } = await db
         .from("reactions")
         .select("option_id", { count: "exact", head: true })
         .eq("room_id", room.id)
-        .eq("member_id", me.id);
+        .eq("member_id", me.id)
+        .in("option_id", (opts ?? []).map((o) => o.id));
       if ((count ?? 0) >= (opts ?? []).length) await markSubmitted(db, room.id, me.id, "react");
+      return;
+    }
+    case "react_part": {
+      requireStage(room, "parts");
+      if (!participant) throw new HttpError(403, "Tiebreakers don't do this step.");
+      const { data: out } = await db
+        .from("ai_outputs")
+        .select("payload")
+        .eq("room_id", room.id)
+        .eq("kind", "parts")
+        .eq("round", room.round)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      const choiceIds = ((out?.payload as PartsPayload | undefined)?.parts ?? []).flatMap((p) => p.choices.map((c) => c.id));
+      if (!choiceIds.includes(a.choiceId)) throw new HttpError(400, "That choice isn't in this round.");
+      await db.from("part_reactions").upsert(
+        { room_id: room.id, member_id: me.id, round: room.round, choice_id: a.choiceId, value: a.value, updated_at: new Date().toISOString() },
+        { onConflict: "room_id,member_id,round,choice_id" },
+      );
+      const { count } = await db
+        .from("part_reactions")
+        .select("choice_id", { count: "exact", head: true })
+        .eq("room_id", room.id)
+        .eq("member_id", me.id)
+        .eq("round", room.round);
+      if ((count ?? 0) >= choiceIds.length) await markSubmitted(db, room.id, me.id, "parts");
       return;
     }
     case "comment": {
