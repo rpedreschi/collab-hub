@@ -9,7 +9,7 @@ import { followupQuestions, nominationAdvice } from "@/lib/ai";
 import type { Followup } from "@/lib/followups";
 import type { PartsPayload, ProblemPayload } from "@/lib/types";
 
-export const maxDuration = 120; // AI steps run in after() on this function
+export const maxDuration = 300; // AI steps run in after() on this function
 
 type Ctx = { params: Promise<{ id: string }> };
 

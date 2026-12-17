@@ -211,11 +211,69 @@ ${data(args.entries.map((e) => ({ member: a.toAlias.get(e.member.id), text: e.te
 
 // ---------------------------------------------------------------- 2. buildOptions
 
+// ---------------------------------------------------------------- real places
+
+/**
+ * Look up real, named things (restaurants, venues, films, products, trips)
+ * that fit the decision, with links. Returns plain-text notes for the options
+ * step, or "" when nothing needs looking up or the search fails. Separate from
+ * the structured options call so search citations never mix with it.
+ */
+export async function researchOptions(args: {
+  statement: string;
+  agreed?: string;
+  round?: string;
+  memberOptions: string[];
+}): Promise<string> {
+  if (aiStubbed()) return "";
+  const system = `${DATA_RULES}
+
+Task: help a group make a decision by finding REAL, specific candidates on the web: actual restaurants, venues, films, products, trips or events with their names, a one-line description, and a link you actually found.
+- The link must be for that one place or thing: its own website, or its own page on a listing site (Yelp, OpenTable, Google Maps, IMDb...). Never a search results page or a "best of" article. If you can't find such a link, leave the URL empty.
+- Respect every constraint in the brief: area, budget, timing, what they already agreed on, what anyone said no to.
+- If the group named specific places, look those up too (to confirm they exist and get a link).
+- Prefer places that are currently open or available. Do not invent anything: only list what your searches found.
+- If this decision is not about things that can be looked up (for example a family rule or a personal choice), reply with exactly NONE and do not search.
+- Reply with a plain list, one candidate per line: Name | one-line description | URL (or empty). Up to 8 lines.`;
+  const user = `Brief:
+${data({ statement: args.statement, agreed: args.agreed ?? "", round: args.round ?? "", memberIdeas: args.memberOptions })}`;
+  try {
+    const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: user }];
+    for (let turn = 0; turn < 3; turn++) {
+      const res = await client().beta.messages.create({
+        model: MODEL,
+        max_tokens: 8000,
+        betas: ["server-side-fallback-2026-07-01"],
+        fallbacks: "default",
+        output_config: { effort: "low" },
+        system,
+        tools: [{ type: "web_search_20260318", name: "web_search", max_uses: 5 }],
+        messages,
+      });
+      if (res.stop_reason === "pause_turn") {
+        messages.push({ role: "assistant", content: res.content });
+        continue;
+      }
+      if (res.stop_reason !== "end_turn") return "";
+      const text = res.content
+        .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
+        .map((b) => b.text)
+        .join("")
+        .trim();
+      return text === "NONE" ? "" : text.slice(0, 6000);
+    }
+  } catch (err) {
+    console.error("researchOptions failed", err);
+  }
+  return "";
+}
+
 const OptionsSchema = z.object({
   options: z.array(
     z.object({
       text: z.string().describe("Short option title, under 80 characters"),
       detail: z.string().describe("One sentence on why it might fit, or empty string"),
+      url: z.string().describe("Link to the real place or thing from the research notes, or empty string"),
       source: z.string().describe("Alias of the member who proposed it, or 'ai' if you added it"),
       mergedFrom: z.array(z.string()).describe("Aliases of every member who proposed this or a near-duplicate"),
     }),
@@ -233,19 +291,19 @@ export async function buildOptions(args: {
   /** What the group settled in "what do we need to agree on?". */
   agreed?: { question: string; status: "agreed" | "either" | "open"; kept: string[] }[];
 }): Promise<{
-  options: { text: string; detail: string; source: string; mergedFrom: string[] }[];
+  options: { text: string; detail: string; source: string; mergedFrom: string[]; url: string | null }[];
   contributions: Contribution[];
 }> {
   const a = aliasMap(args.members);
   const aiRange = args.mode === "ai_all" ? "5 to 7" : "2 to 4";
 
   if (aiStubbed()) {
-    const seen = new Map<string, { text: string; detail: string; source: string; mergedFrom: string[] }>();
+    const seen = new Map<string, { text: string; detail: string; source: string; mergedFrom: string[]; url: string | null }>();
     for (const o of args.memberOptions) {
       const key = o.text.trim().toLowerCase();
       const hit = seen.get(key);
       if (hit) hit.mergedFrom.push(o.member.id);
-      else seen.set(key, { text: o.text.trim(), detail: "", source: o.member.id, mergedFrom: [o.member.id] });
+      else seen.set(key, { text: o.text.trim(), detail: "", source: o.member.id, mergedFrom: [o.member.id], url: null });
     }
     const n = args.mode === "ai_all" ? 5 : 2;
     const ai = Array.from({ length: n }, (_, i) => ({
@@ -253,6 +311,7 @@ export async function buildOptions(args: {
       detail: "Stub option (set ANTHROPIC_API_KEY for real suggestions).",
       source: "ai",
       mergedFrom: [] as string[],
+      url: null,
     }));
     return {
       options: [...seen.values(), ...ai],
@@ -281,6 +340,17 @@ ${args.agreed
   )
   .join("\n")}`
     : "";
+  const research = await researchOptions({
+    statement: args.statement,
+    agreed: agreedPart,
+    round: roundPart,
+    memberOptions: args.memberOptions.map((o) => o.text),
+  });
+  const researchPart = research
+    ? `Research notes: real candidates found on the web just now (name | description | link):
+${data(research)}
+Base your own options on these real candidates: use their real names in the title and put their link in "url". Only use links that appear in these notes.`
+    : "";
   const memberPart =
     args.mode === "ai_all"
       ? "The group asked the AI to create all the options. There are no member options."
@@ -302,6 +372,7 @@ Task: build the final list of options for the group to pick from.
 Members: ${JSON.stringify(a.roster)}
 ${agreedPart}
 ${roundPart}
+${researchPart}
 ${memberPart}`,
   );
 
@@ -309,7 +380,11 @@ ${memberPart}`,
     const isAi = o.source.trim().toLowerCase() === "ai";
     const mergedFrom = a.ids(o.mergedFrom);
     const src = isAi ? "ai" : (a.fromAlias.get(o.source.trim()) ?? mergedFrom[0] ?? "ai");
-    return { text: o.text.trim(), detail: a.names(o.detail.trim()), source: src, mergedFrom: src === "ai" ? [] : mergedFrom };
+    // Only keep links the research actually returned.
+    const url = o.url.trim();
+    const isSearchPage = /[/?&](search|find_desc|q)[/=?]/i.test(url);
+    const safe = /^https?:\/\/\S+$/.test(url) && research.includes(url) && !isSearchPage ? url : null;
+    return { text: o.text.trim(), detail: a.names(o.detail.trim()), source: src, mergedFrom: src === "ai" ? [] : mergedFrom, url: safe };
   });
   return { options, contributions: mapContributions(out.contributions, a, args.members) };
 }

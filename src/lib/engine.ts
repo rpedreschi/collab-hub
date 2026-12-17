@@ -323,6 +323,7 @@ async function createOptions(ctx: Ctx, statement: string, memberOptions: { membe
         detail: o.detail || null,
         source: o.source,
         merged_from: o.mergedFrom,
+        url: o.url,
         round: room.round,
       })),
     )

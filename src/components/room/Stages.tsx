@@ -49,6 +49,22 @@ export function StepHeader({
   );
 }
 
+/** Link to the real place an option is based on (found by the AI's web search). */
+export function PlaceLink({ url }: { url: string | null }) {
+  if (!url) return null;
+  let host = url;
+  try {
+    host = new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+  return (
+    <a href={url} target="_blank" rel="noopener noreferrer nofollow" className="mt-1 inline-block text-sm text-violet-700 underline">
+      {host} ↗
+    </a>
+  );
+}
+
 export function NextUp({ children }: { children: React.ReactNode }) {
   return <p className="text-xs text-stone-500">Next: {children}</p>;
 }
@@ -327,6 +343,7 @@ function OptionList({
                 {isHi && !isSel && <span className="text-xs font-semibold">★</span>}
               </div>
               {o.detail && <div className="mt-0.5 text-sm text-stone-600">{o.detail}</div>}
+              <PlaceLink url={o.url} />
               {showPicks && <ReactionChips s={s} optionId={o.id} />}
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 <SourceTag s={s} source={o.source} mergedFrom={o.merged_from} />
@@ -455,6 +472,7 @@ export function ReactStage({ s, act }: { s: RoomState; act: Act }) {
         <div key={o.id} className="card">
           <div className="font-medium">{o.text}</div>
           {o.detail && <div className="mt-0.5 text-sm text-stone-600">{o.detail}</div>}
+              <PlaceLink url={o.url} />
           <div className="mt-1">
             <SourceTag s={s} source={o.source} mergedFrom={o.merged_from} />
           </div>
@@ -527,6 +545,7 @@ export function DiscussStage({ s, act }: { s: RoomState; act: Act }) {
                 {out && <span className="shrink-0 rounded-full bg-stone-100 px-2 py-0.5 text-xs text-stone-600">Someone said no</span>}
               </div>
               {o.detail && <div className="mt-0.5 text-sm text-stone-600">{o.detail}</div>}
+              <PlaceLink url={o.url} />
               <ReactionChips s={s} optionId={o.id} />
               {participant && !ready && <ReactButtons value={mine[o.id]} onChange={(v) => react(o.id, v)} />}
             </div>
@@ -768,6 +787,7 @@ export function ResultStage({ s }: { s: RoomState }) {
         <div className="text-sm font-medium text-stone-500">Decided · {METHOD_LABEL[res.method]}</div>
         <h2 className="text-2xl font-semibold">{opt?.text ?? "No decision"}</h2>
         {opt?.detail && <p className="text-stone-600">{opt.detail}</p>}
+        <PlaceLink url={opt?.url ?? null} />
         <div className="pt-1">
           <SourceTag s={s} source={opt?.source ?? "ai"} mergedFrom={opt?.merged_from ?? []} />
         </div>

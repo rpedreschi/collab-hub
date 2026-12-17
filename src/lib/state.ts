@@ -50,7 +50,7 @@ export interface RoomState {
     result: RoomResult | null;
     options: { id: string; text: string }[];
   }[];
-  options: { id: string; text: string; detail: string | null; source: string; merged_from: string[] }[];
+  options: { id: string; text: string; detail: string | null; source: string; merged_from: string[]; url: string | null }[];
   mine: {
     problem: string | null;
     /** Private AI follow-up questions on my entry, and whether I still owe answers. */
@@ -87,7 +87,7 @@ export async function loadRoomState(
       supabase.from("members").select("*").eq("room_id", roomId).order("joined_at"),
       supabase.from("submissions").select("member_id, step").eq("room_id", roomId),
       supabase.from("ai_outputs").select("id, kind, payload, created_at, round").eq("room_id", roomId).order("created_at"),
-      supabase.from("options").select("id, text, detail, source, merged_from, round").eq("room_id", roomId).order("position"),
+      supabase.from("options").select("id, text, detail, source, merged_from, url, round").eq("room_id", roomId).order("position"),
       supabase.from("problem_entries").select("member_id, text, followups, followup_status").eq("room_id", roomId),
       supabase.from("option_submissions").select("member_id, text").eq("room_id", roomId).order("created_at"),
       supabase.from("picks").select("member_id, option_id, round").eq("room_id", roomId),
@@ -168,7 +168,7 @@ export async function loadRoomState(
     waitingOnMe: !!step && !(submitted[step] ?? []).includes(me.id) && !room.busy,
     outputs: out,
     history,
-    options: currentOptions.map(({ id, text, detail, source, merged_from }) => ({ id, text, detail, source, merged_from })),
+    options: currentOptions.map(({ id, text, detail, source, merged_from, url }) => ({ id, text, detail, source, merged_from, url })),
     mine: {
       problem: myEntry?.text ?? null,
       followups: myEntry?.followups ?? [],
