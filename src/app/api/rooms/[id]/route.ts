@@ -5,7 +5,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { loadRoomState } from "@/lib/state";
 import { advance, isParticipant, RoundError, startRound, type MemberRow, type RoomRow } from "@/lib/engine";
 import { createInvite } from "@/lib/invites";
-import { nominationAdvice } from "@/lib/ai";
+import { followupQuestions, nominationAdvice } from "@/lib/ai";
+import type { Followup } from "@/lib/followups";
 import type { ProblemPayload } from "@/lib/types";
 
 export const maxDuration = 120; // AI steps run in after() on this function
@@ -39,6 +40,7 @@ const Action = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ready"), ready: z.boolean() }),
   z.object({ type: z.literal("narrow"), optionIds: z.array(z.string().uuid()).min(1).max(20) }),
   z.object({ type: z.literal("restart") }),
+  z.object({ type: z.literal("answer_followups"), answers: z.array(z.string().max(500)).max(2) }),
   z.object({ type: z.literal("respond_compromise"), accept: z.boolean() }),
   z.object({ type: z.literal("invite"), email: z.string().email().optional().or(z.literal("")), name: z.string().max(60).optional() }),
   z.object({ type: z.literal("tiebreak_done") }),
@@ -100,9 +102,50 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
       requireStage(room, "problem");
       if (!participant) throw new HttpError(403, "Tiebreakers only pick.");
       await db.from("problem_entries").upsert(
-        { room_id: room.id, member_id: me.id, text: a.text, submitted_at: new Date().toISOString() },
+        {
+          room_id: room.id,
+          member_id: me.id,
+          text: a.text,
+          submitted_at: new Date().toISOString(),
+          followups: [],
+          followup_status: "none",
+        },
         { onConflict: "room_id,member_id" },
       );
+      // Too vague to give good options? Ask them (privately) first. If the AI
+      // is slow or fails, just carry on without questions.
+      const questions = await Promise.race([
+        followupQuestions({ title: room.title, text: a.text }).catch(() => [] as string[]),
+        new Promise<string[]>((r) => setTimeout(() => r([]), 25000)),
+      ]);
+      if (questions.length) {
+        const followups: Followup[] = questions.map((question) => ({ question, answer: null }));
+        await db
+          .from("problem_entries")
+          .update({ followups, followup_status: "asked" })
+          .eq("room_id", room.id)
+          .eq("member_id", me.id);
+        await db.from("submissions").delete().eq("room_id", room.id).eq("member_id", me.id).eq("step", "problem");
+        return { followups };
+      }
+      await markSubmitted(db, room.id, me.id, "problem");
+      return;
+    }
+    case "answer_followups": {
+      requireStage(room, "problem");
+      const { data: entry } = await db
+        .from("problem_entries")
+        .select("followups, followup_status")
+        .eq("room_id", room.id)
+        .eq("member_id", me.id)
+        .maybeSingle();
+      if (!entry || entry.followup_status !== "asked") throw new HttpError(409, "There's nothing to answer.");
+      const followups = (entry.followups as Followup[]).map((f, i) => ({ ...f, answer: a.answers[i]?.trim() || null }));
+      await db
+        .from("problem_entries")
+        .update({ followups, followup_status: "done" })
+        .eq("room_id", room.id)
+        .eq("member_id", me.id);
       await markSubmitted(db, room.id, me.id, "problem");
       return;
     }

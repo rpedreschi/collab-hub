@@ -34,6 +34,7 @@ async function callClaude<S extends z.ZodType>(
   schema: S,
   system: string,
   user: string,
+  effort: "low" | "medium" = "medium",
 ): Promise<z.infer<S>> {
   let lastErr: unknown;
   // Retry once on invalid / unparseable JSON.
@@ -44,7 +45,7 @@ async function callClaude<S extends z.ZodType>(
         max_tokens: 16000,
         betas: ["server-side-fallback-2026-07-01"],
         fallbacks: "default",
-        output_config: { effort: "medium", format: betaZodOutputFormat(schema) },
+        output_config: { effort, format: betaZodOutputFormat(schema) },
         system,
         messages: [{ role: "user", content: user }],
       });
@@ -124,6 +125,38 @@ const ProblemSchema = z.object({
   conflicts: z.array(z.string()).describe("Priorities that pull in different directions"),
   contributions: z.array(ContributionSchema),
 });
+
+// ---------------------------------------------------------------- private follow-ups
+
+const FollowupSchema = z.object({
+  questions: z.array(z.string()).describe("0 to 2 short questions; empty when the entry is clear enough"),
+});
+
+/**
+ * Look at ONE person's private entry and decide whether a question or two
+ * would make the options noticeably better. Only that person sees them.
+ */
+export async function followupQuestions(args: { title: string; text: string }): Promise<string[]> {
+  if (aiStubbed()) {
+    // Lets tests exercise the flow: very short entries get a question.
+    return args.text.trim().length < 30 ? ["(stub) Can you say a bit more about what you want?"] : [];
+  }
+  const out = await callClaude(
+    FollowupSchema,
+    `${DATA_RULES}
+
+Task: one person has privately described what matters to them for a group decision. Decide whether asking THEM one or two short questions would noticeably improve the concrete options the group gets next.
+- Ask only for details that change the options: where (area, city), when, budget, how long, who's involved, hard no's, or what a vague word means to them ("fun", "cheap", "close").
+- Never ask about something they already answered, and never ask about other people.
+- If the entry is already specific enough, return no questions. Most entries need zero or one.
+- Each question under 15 words, friendly and plain. No preamble.`,
+    `Decision: ${JSON.stringify(args.title)}
+Their private entry:
+${data({ text: args.text })}`,
+    "low",
+  );
+  return out.questions.map((q) => q.trim()).filter(Boolean).slice(0, 2);
+}
 
 export async function mergeProblem(args: {
   title: string;

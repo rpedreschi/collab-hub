@@ -105,11 +105,24 @@ export function ProblemStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
   const [busy, setBusy] = useState(false);
   if (s.me.role === "tiebreaker") return <Waiting>The group is still sharing what matters to them.</Waiting>;
 
+  if (!editing && s.mine.followupsPending) return <Followups s={s} act={act} />;
+
   if (!editing)
     return (
       <section className="card space-y-3">
         <StepHeader s={s} step="problem" title="Your answer is in ✓" />
         <p className="whitespace-pre-wrap rounded-xl bg-stone-50 p-3 text-stone-700">{s.mine.problem}</p>
+        {s.mine.followups.some((f) => f.answer) && (
+          <ul className="space-y-1 rounded-xl bg-stone-50 p-3 text-sm text-stone-700">
+            {s.mine.followups
+              .filter((f) => f.answer)
+              .map((f, i) => (
+                <li key={i}>
+                  <span className="text-stone-500">{f.question}</span> {f.answer}
+                </li>
+              ))}
+          </ul>
+        )}
         <p className="text-xs text-stone-500">{PRIVATE_NOTE}</p>
         <NextUp>once everyone has answered, the AI writes one shared summary and shows how each answer shaped it.</NextUp>
         <button className="btn-secondary w-full" onClick={() => setEditing(true)}>
@@ -145,7 +158,44 @@ export function ProblemStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
           if (r.ok) setEditing(false);
         }}
       >
-        Submit privately
+        {busy ? "Checking your answer…" : "Submit privately"}
+      </button>
+    </section>
+  );
+}
+
+/** The AI's private follow-up questions: answer them or skip. */
+function Followups({ s, act }: { s: RoomState; act: Act }) {
+  const qs = s.mine.followups;
+  const [answers, setAnswers] = useState<string[]>(qs.map(() => ""));
+  const [busy, setBusy] = useState(false);
+  const send = async (list: string[]) => {
+    setBusy(true);
+    await act({ type: "answer_followups", answers: list });
+    setBusy(false);
+  };
+  return (
+    <section className="card space-y-3">
+      <StepHeader s={s} step="problem" title={qs.length > 1 ? "Two quick questions, just for you" : "One quick question, just for you"}>
+        A little more detail helps the AI suggest real options instead of general ideas.
+      </StepHeader>
+      {qs.map((f, i) => (
+        <label key={i} className="block space-y-1">
+          <span className="text-sm font-medium">{f.question}</span>
+          <input
+            className="input"
+            maxLength={500}
+            value={answers[i]}
+            onChange={(e) => setAnswers(answers.map((x, j) => (j === i ? e.target.value : x)))}
+          />
+        </label>
+      ))}
+      <p className="text-xs text-stone-500">🔒 Only you see these questions and your answers. The AI uses them in the shared summary.</p>
+      <button className="btn-primary w-full" disabled={busy || answers.every((x) => !x.trim())} onClick={() => send(answers)}>
+        {busy ? "Sending…" : "Send"}
+      </button>
+      <button className="w-full text-sm text-stone-500 underline" disabled={busy} onClick={() => send([])}>
+        Skip, my answer is fine as it is
       </button>
     </section>
   );

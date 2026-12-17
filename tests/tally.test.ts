@@ -51,3 +51,17 @@ describe("tallyReactions", () => {
     expect(r.kind).toBe("split");
   });
 });
+
+import { entryWithFollowups } from "../src/lib/followups";
+
+describe("entryWithFollowups", () => {
+  it("adds only answered follow-ups", () => {
+    expect(entryWithFollowups("Dinner", [])).toBe("Dinner");
+    const t = entryWithFollowups("Dinner", [
+      { question: "Where?", answer: " Downtown " },
+      { question: "Budget?", answer: null },
+    ]);
+    expect(t).toContain("Q: Where?\nA: Downtown");
+    expect(t).not.toContain("Budget?");
+  });
+});

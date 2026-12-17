@@ -1,7 +1,16 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { buildOptions, finalCall, frameRound, mergeProblem, recommend, summarizeReactions, type MemberRef } from "@/lib/ai";
+import {
+  buildOptions,
+  finalCall,
+  frameRound,
+  mergeProblem,
+  recommend,
+  summarizeReactions,
+  type MemberRef,
+} from "@/lib/ai";
+import { entryWithFollowups, type Followup } from "@/lib/followups";
 import { favourites, tallyPicks, tallyReactions, type Reaction } from "@/lib/tally";
 import type {
   Contribution,
@@ -213,14 +222,14 @@ async function fromProblem(ctx: Ctx, reason: StageLogEntry["reason"]) {
   const { db, room } = ctx;
   const { data: entries } = await db
     .from("problem_entries")
-    .select("member_id, text")
+    .select("member_id, text, followups")
     .eq("room_id", room.id);
   const byId = new Map(ctx.members.map((m) => [m.id, m]));
   const merged = await mergeProblem({
     title: room.title,
     entries: (entries ?? [])
       .filter((e) => byId.has(e.member_id))
-      .map((e) => ({ member: ref(byId.get(e.member_id)!), text: e.text })),
+      .map((e) => ({ member: ref(byId.get(e.member_id)!), text: entryWithFollowups(e.text, (e.followups ?? []) as Followup[]) })),
   });
   const payload: ProblemPayload = { ...merged, missing: missingFor(ctx) };
   await saveOutput(db, room.id, "problem", payload, room.round);

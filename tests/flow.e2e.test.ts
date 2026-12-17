@@ -122,12 +122,24 @@ describe("full decision flow", () => {
     const groupToken = created.invites[0].token;
     await andy.api(`/api/invites/${groupToken}`, { displayName: "Andy" });
 
-    // Problem: private entries
+    // Problem: private entries. A vague one gets a private follow-up question first.
+    const asked = await rachel.act({ type: "submit_problem", text: "Dinner" });
+    expect(asked.followups?.length).toBeGreaterThan(0);
+    let s = await rachel.state();
+    expect(s.mine.followupsPending).toBe(true);
+    expect(s.submitted.problem ?? []).not.toContain(s.me.id); // not done until answered
+    const question = asked.followups[0].question as string;
+    s = await andy.state();
+    expect(s.mine.problem).toBeNull(); // Andy can't see Rachel's entry...
+    expect(JSON.stringify(s)).not.toContain(question); // ...or her follow-up questions
     await rachel.act({ type: "submit_problem", text: "Somewhere quiet where we can talk. Not too pricey." });
-    let s = await andy.state();
-    expect(s.mine.problem).toBeNull(); // Andy can't see Rachel's entry
+    s = await rachel.state();
+    if (s.mine.followupsPending)
+      await rachel.act({ type: "answer_followups", answers: ["Downtown, around $25 each, this Friday at 7."] });
+    s = await andy.state();
     expect(JSON.stringify(s)).not.toContain("Somewhere quiet");
-    await andy.act({ type: "submit_problem", text: "I want spicy food and I'm starving, so close by." });
+    const andyAsked = await andy.act({ type: "submit_problem", text: "I want spicy food and I'm starving, so close by." });
+    if (andyAsked.followups?.length) await andy.act({ type: "answer_followups", answers: [] }); // skip
 
     s = await waitForStage(andy, "options");
     expect(s.outputs.problem.payload.segments.length).toBeGreaterThan(0);

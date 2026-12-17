@@ -44,7 +44,11 @@ export interface RoomState {
     options: { id: string; text: string }[];
   }[];
   options: { id: string; text: string; detail: string | null; source: string; merged_from: string[] }[];
-  mine: { problem: string | null; options: string[]; picks: Record<number, string>; reactions: Record<string, ReactionValue> };
+  mine: {
+    problem: string | null;
+    /** Private AI follow-up questions on my entry, and whether I still owe answers. */
+    followups: { question: string; answer: string | null }[];
+    followupsPending: boolean; options: string[]; picks: Record<number, string>; reactions: Record<string, ReactionValue> };
   picks: { member_id: string; option_id: string; round: number }[]; // only revealed ones (RLS)
   reactions: { member_id: string; option_id: string; value: ReactionValue }[]; // own + revealed (RLS)
   comments: { id: string; member_id: string; text: string; created_at: string }[];
@@ -76,7 +80,7 @@ export async function loadRoomState(
       supabase.from("submissions").select("member_id, step").eq("room_id", roomId),
       supabase.from("ai_outputs").select("id, kind, payload, created_at, round").eq("room_id", roomId).order("created_at"),
       supabase.from("options").select("id, text, detail, source, merged_from, round").eq("room_id", roomId).order("position"),
-      supabase.from("problem_entries").select("member_id, text").eq("room_id", roomId),
+      supabase.from("problem_entries").select("member_id, text, followups, followup_status").eq("room_id", roomId),
       supabase.from("option_submissions").select("member_id, text").eq("room_id", roomId).order("created_at"),
       supabase.from("picks").select("member_id, option_id, round").eq("room_id", roomId),
       supabase.from("invites").select("id, token, email, name, role, status").eq("room_id", roomId).order("created_at"),
@@ -121,6 +125,7 @@ export async function loadRoomState(
     });
   }
   const currentOptions = allOptions.filter((o) => o.round === room.round);
+  const myEntry = (problem.data ?? []).find((p) => p.member_id === me.id);
   const currentIds = new Set(currentOptions.map((o) => o.id));
 
   const rec = out.recommend;
@@ -156,7 +161,9 @@ export async function loadRoomState(
     history,
     options: currentOptions.map(({ id, text, detail, source, merged_from }) => ({ id, text, detail, source, merged_from })),
     mine: {
-      problem: (problem.data ?? []).find((p) => p.member_id === me.id)?.text ?? null,
+      problem: myEntry?.text ?? null,
+      followups: myEntry?.followups ?? [],
+      followupsPending: myEntry?.followup_status === "asked",
       options: (optSubs.data ?? []).filter((o) => o.member_id === me.id).map((o) => o.text),
       picks: myPicks,
       reactions: Object.fromEntries(
