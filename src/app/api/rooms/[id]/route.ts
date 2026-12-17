@@ -116,7 +116,7 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
       // Too vague to give good options? Ask them (privately) first. If the AI
       // is slow or fails, just carry on without questions.
       const questions = await Promise.race([
-        followupQuestions({ title: room.title, text: a.text }).catch(() => [] as string[]),
+        followupQuestions({ title: room.title, text: a.text, kind: room.use_case }).catch(() => [] as string[]),
         new Promise<string[]>((r) => setTimeout(() => r([]), 25000)),
       ]);
       if (questions.length) {

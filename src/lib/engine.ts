@@ -43,6 +43,7 @@ export interface RoomRow {
   busy_since: string | null;
   stage_log: StageLogEntry[];
   created_by: string;
+  use_case: string;
   round: number;
 }
 
@@ -243,6 +244,7 @@ async function fromProblem(ctx: Ctx, reason: StageLogEntry["reason"]) {
   // "What do we need to agree on?" If the decision has parts to settle first
   // (area, type, budget...), do that before building specific options.
   const found = await extractParts({
+    kind: room.use_case,
     title: room.title,
     statement: merged.statement,
     members: ctx.members.filter(isParticipant).map(ref),
@@ -302,6 +304,8 @@ async function createOptions(ctx: Ctx, statement: string, memberOptions: { membe
   const framing = (await latestOutput(db, room.id, "round", room.round))?.payload as RoundPayload | undefined;
   const agreed = (await latestOutput(db, room.id, "agreed", room.round))?.payload as AgreedPayload | undefined;
   const built = await buildOptions({
+    kind: room.use_case,
+    title: room.title,
     statement,
     members: ctx.members.filter(isParticipant).map(ref),
     memberOptions,
@@ -521,6 +525,7 @@ export async function startRound(
     if (shortlist.length === 0) throw new RoundError("Pick at least one option to carry forward.");
 
     const framed = await frameRound({
+      kind: room.use_case,
       statement: inputs.statement,
       members: ctx.members.filter(isParticipant).map(ref),
       shortlist,

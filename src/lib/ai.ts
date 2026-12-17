@@ -3,6 +3,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod/v4";
 import type { Contribution, Segment } from "@/lib/types";
+import { kindLine } from "@/lib/useCases";
 
 // All Claude calls live here and run only on the server. Members are shown to
 // the model as short aliases (M1, M2...) and options as O1, O2..., and we map
@@ -136,7 +137,7 @@ const FollowupSchema = z.object({
  * Look at ONE person's private entry and decide whether a question or two
  * would make the options noticeably better. Only that person sees them.
  */
-export async function followupQuestions(args: { title: string; text: string }): Promise<string[]> {
+export async function followupQuestions(args: { title: string; text: string; kind?: string }): Promise<string[]> {
   if (aiStubbed()) {
     // Lets tests exercise the flow: very short entries get a question.
     return args.text.trim().length < 30 ? ["(stub) Can you say a bit more about what you want?"] : [];
@@ -146,11 +147,11 @@ export async function followupQuestions(args: { title: string; text: string }): 
     `${DATA_RULES}
 
 Task: one person has privately described what matters to them for a group decision. Decide whether asking THEM one or two short questions would noticeably improve the concrete options the group gets next.
-- Ask only for details that change the options: where (area, city), when, budget, how long, who's involved, hard no's, or what a vague word means to them ("fun", "cheap", "close").
+- Ask only for details that change the options: the goal or what success looks like, limits (where, when, budget, time, people, resources), what they'd rule out, or what a vague word means to them ("fun", "cheap", "aggressive", "soon").
 - Never ask about something they already answered, and never ask about other people.
 - If the entry is already specific enough, return no questions. Most entries need zero or one.
 - Each question under 15 words, friendly and plain. No preamble.`,
-    `Decision: ${JSON.stringify(args.title)}
+    `${kindLine(args.kind)}Decision: ${JSON.stringify(args.title)}
 Their private entry:
 ${data({ text: args.text })}`,
     "low",
@@ -211,15 +212,18 @@ ${data(args.entries.map((e) => ({ member: a.toAlias.get(e.member.id), text: e.te
 
 // ---------------------------------------------------------------- 2. buildOptions
 
-// ---------------------------------------------------------------- real places
+// ---------------------------------------------------------------- web research
 
 /**
- * Look up real, named things (restaurants, venues, films, products, trips)
- * that fit the decision, with links. Returns plain-text notes for the options
+ * Look things up on the web: real, named candidates (restaurants, films,
+ * products, trips...) or, for strategy and debates, evidence and real examples
+ * with sources. Returns plain-text notes for the options
  * step, or "" when nothing needs looking up or the search fails. Separate from
  * the structured options call so search citations never mix with it.
  */
 export async function researchOptions(args: {
+  kind?: string;
+  title?: string;
   statement: string;
   agreed?: string;
   round?: string;
@@ -228,14 +232,15 @@ export async function researchOptions(args: {
   if (aiStubbed()) return "";
   const system = `${DATA_RULES}
 
-Task: help a group make a decision by finding REAL, specific candidates on the web: actual restaurants, venues, films, products, trips or events with their names, a one-line description, and a link you actually found.
-- The link must be for that one place or thing: its own website, or its own page on a listing site (Yelp, OpenTable, Google Maps, IMDb...). Never a search results page or a "best of" article. If you can't find such a link, leave the URL empty.
-- Respect every constraint in the brief: area, budget, timing, what they already agreed on, what anyone said no to.
-- If the group named specific places, look those up too (to confirm they exist and get a link).
-- Prefer places that are currently open or available. Do not invent anything: only list what your searches found.
-- If this decision is not about things that can be looked up (for example a family rule or a personal choice), reply with exactly NONE and do not search.
-- Reply with a plain list, one candidate per line: Name | one-line description | URL (or empty). Up to 8 lines.`;
-  const user = `Brief:
+Task: help a group make a decision by finding what on the web would make their options real and well-informed. First decide which kind of decision this is:
+A) Choosing among real, named things (restaurants, venues, films, products, trips, events, services, homes...). Find specific candidates that exist. One per line: Name | one-line description | URL.
+   The link must be for that one thing: its own website, or its own page on a listing site (Yelp, OpenTable, Google Maps, IMDb...). For a product, that is the maker's or a store's product page. Never a search results page, a review, or a "best of" article. Prefer things currently available.
+B) A strategy, plan or debate (which direction to take, how to approach something, who is right). Find a few credible facts, data points or real examples of how others handled the same question. One per line: Approach or finding | one-line summary of what it shows | URL of the page that says it. Prefer primary or reputable sources.
+C) Something personal or internal that searching would not help with (a family rule, who does which chore, a name, a matter of taste). Reply with exactly NONE and do not search.
+- Respect every constraint in the brief: what they already agreed on, limits like area, budget or timing, and what anyone said no to.
+- If members named specific things or approaches, look those up too.
+- Do not invent anything: only list what your searches found. If you can't find a fitting link, leave the URL empty. Up to 8 lines.`;
+  const user = `${kindLine(args.kind)}${args.title ? `Decision: ${JSON.stringify(args.title)}\n` : ""}Brief:
 ${data({ statement: args.statement, agreed: args.agreed ?? "", round: args.round ?? "", memberIdeas: args.memberOptions })}`;
   try {
     const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: user }];
@@ -273,7 +278,7 @@ const OptionsSchema = z.object({
     z.object({
       text: z.string().describe("Short option title, under 80 characters"),
       detail: z.string().describe("One sentence on why it might fit, or empty string"),
-      url: z.string().describe("Link to the real place or thing from the research notes, or empty string"),
+      url: z.string().describe("Link from the research notes: the real thing this option is, or the source behind it. Empty string if none"),
       source: z.string().describe("Alias of the member who proposed it, or 'ai' if you added it"),
       mergedFrom: z.array(z.string()).describe("Aliases of every member who proposed this or a near-duplicate"),
     }),
@@ -282,6 +287,8 @@ const OptionsSchema = z.object({
 });
 
 export async function buildOptions(args: {
+  kind?: string;
+  title?: string;
   statement: string;
   members: MemberRef[];
   memberOptions: { member: MemberRef; text: string }[];
@@ -341,15 +348,17 @@ ${args.agreed
   .join("\n")}`
     : "";
   const research = await researchOptions({
+    kind: args.kind,
+    title: args.title,
     statement: args.statement,
     agreed: agreedPart,
     round: roundPart,
     memberOptions: args.memberOptions.map((o) => o.text),
   });
   const researchPart = research
-    ? `Research notes: real candidates found on the web just now (name | description | link):
+    ? `Research notes found on the web just now (name or finding | description | link):
 ${data(research)}
-Base your own options on these real candidates: use their real names in the title and put their link in "url". Only use links that appear in these notes.`
+Base your options on these notes. For real things, use their real names in the title and their link in "url". For findings and examples, use them to make approaches concrete and put the source link in "url" of the option it supports. Only use links that appear in these notes.`
     : "";
   const memberPart =
     args.mode === "ai_all"
@@ -366,9 +375,9 @@ Task: build the final list of options for the group to pick from.
 - Keep every distinct member option that is an actual choice. If a member wrote a preference or criterion rather than a choice (for example "local", "cheap", "somewhere quiet"), do not make it an option: apply it to the options instead and say so in their contribution.
 - Merge near-duplicates into one option and list every proposer in "mergedFrom"; "source" is the first proposer.
 - Then add ${aiRange} new options of your own with source "ai" and empty mergedFrom. AI options should help bridge the priorities in the problem statement.
-- Make your options concrete things the group could actually do or choose, not broad categories. If the problem statement lacks what you need to be specific (for example a location), say what is missing in the option's detail.
+- Make every option concrete and specific, not a broad category: a real thing the group could choose, or a clear approach or position they could commit to. For approaches and positions, say the main trade-off in the detail. If the problem statement lacks what you need to be specific (for example a location, budget, timeframe or goal), say what is missing in the option's detail.
 - Every member gets a contribution entry: which of their options made it in (and what was merged), with a one-sentence "kept" note.`,
-    `Shared problem statement: ${JSON.stringify(args.statement)}
+    `${kindLine(args.kind)}${args.title ? `Decision: ${JSON.stringify(args.title)}\n` : ""}Shared problem statement: ${JSON.stringify(args.statement)}
 Members: ${JSON.stringify(a.roster)}
 ${agreedPart}
 ${roundPart}
@@ -406,10 +415,11 @@ const PartsSchema = z.object({
 
 /**
  * Split the decision into the parts the group should settle before specific
- * options make sense (area, type, budget, timing...). Zero parts when the
+ * options make sense (area, type, budget, timing, goals...). Zero parts when the
  * decision is simple or already specific.
  */
 export async function extractParts(args: {
+  kind?: string;
   title: string;
   statement: string;
   members: MemberRef[];
@@ -428,12 +438,12 @@ export async function extractParts(args: {
     PartsSchema,
     `${DATA_RULES}
 
-Task: before suggesting specific options, find the parts of this decision the group should settle first, so the options can be concrete (for dinner: which area, what kind of food, price; for a trip: where, when, how long, budget).
+Task: before suggesting specific options, find the parts of this decision the group should settle first, so the options can be concrete (for dinner: which area, what kind of food, price; for a trip: where, when, budget; for a strategy: which goal matters most, time horizon, how much risk is acceptable, budget; for a household question: who, how often, what counts as done).
 - Only include parts that actually change which specific options make sense, and that the group has NOT already settled in the problem statement. Use 0 parts if the decision is simple or already specific enough.
-- At most 4 parts. Each has 2 to 4 short, concrete choices grounded in what members said (real places, ranges, dates). No "any"/"no preference" choice: people can say "fine" to everything.
+- At most 4 parts. Each has 2 to 4 short, concrete choices grounded in what members said (real places, ranges, dates, priorities). No "any"/"no preference" choice: people can say "fine" to everything.
 - Tag each part with the members whose input raised it (empty if it is just needed to be specific).
 - Every member gets a contribution entry with a one-sentence "kept" note.`,
-    `Decision: ${JSON.stringify(args.title)}
+    `${kindLine(args.kind)}Decision: ${JSON.stringify(args.title)}
 Shared problem statement: ${JSON.stringify(args.statement)}
 Members: ${JSON.stringify(a.roster)}`,
   );
@@ -610,6 +620,7 @@ const RoundSchema = z.object({
 
 /** Frame a narrowing round: what the group agreed on and the sharper question to answer next. */
 export async function frameRound(args: {
+  kind?: string;
   statement: string;
   members: MemberRef[];
   shortlist: { id: string; text: string; detail?: string | null }[];
@@ -630,10 +641,10 @@ export async function frameRound(args: {
     `${DATA_RULES}
 
 Task: the group wants another round to narrow things down. They carried a shortlist forward.
-- Write ONE short, concrete question that turns the shortlist into an actual choice (for example which specific place, film, date or model). Build on what they said.
+- Write ONE short, concrete question that turns the shortlist into an actual choice (for example which specific place, film, date or model, or which version of a plan and how far to take it). Build on what they said.
 - In 1 to 3 short sentences, say why these made the shortlist, tagged with the members they reflect.
 - Every member gets a contribution entry with a "kept" note.`,
-    `Shared problem statement: ${JSON.stringify(args.statement)}
+    `${kindLine(args.kind)}Shared problem statement: ${JSON.stringify(args.statement)}
 Members: ${JSON.stringify(a.roster)}
 Shortlist:
 ${data(args.shortlist.map((o) => ({ text: o.text, detail: o.detail ?? "" })))}

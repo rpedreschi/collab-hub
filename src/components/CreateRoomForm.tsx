@@ -1,14 +1,9 @@
 "use client";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { USE_CASES, caseFor } from "@/lib/useCases";
 
-const USE_CASES = [
-  { key: "dinner", label: "🍝 Dinner" },
-  { key: "movie", label: "🎬 Movie" },
-  { key: "weekend", label: "🏕️ Weekend plans" },
-  { key: "purchase", label: "🛋️ Something to buy" },
-  { key: "other", label: "✨ Something else" },
-];
+
 
 function Choice<T extends string>({
   value,
@@ -40,7 +35,7 @@ function Choice<T extends string>({
 
 export function CreateRoomForm({ defaultName }: { defaultName: string }) {
   const router = useRouter();
-  const [useCase, setUseCase] = useState("dinner");
+  const [useCase, setUseCase] = useState("other");
   const [title, setTitle] = useState("");
   const [displayName, setDisplayName] = useState(defaultName);
   const [mode, setMode] = useState<"live" | "async">("live");
@@ -112,7 +107,7 @@ export function CreateRoomForm({ defaultName }: { defaultName: string }) {
             className="input"
             required
             maxLength={200}
-            placeholder="Where should we eat Friday?"
+            placeholder={caseFor(useCase).title}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
           />

@@ -5,6 +5,7 @@ import { METHOD_LABEL, type ReactionValue, type RecommendPayload } from "@/lib/t
 import { AttributedText, Contributions, Dots } from "./Attribution";
 import type { Action } from "./useRoom";
 import { colorFor } from "./colors";
+import { caseFor } from "@/lib/useCases";
 
 type Act = (a: Action) => Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }>;
 
@@ -49,7 +50,7 @@ export function StepHeader({
   );
 }
 
-/** Link to the real place an option is based on (found by the AI's web search). */
+/** Link to the real place or thing an option is based on (found by the AI's web search). */
 export function PlaceLink({ url }: { url: string | null }) {
   if (!url) return null;
   let host = url;
@@ -153,11 +154,11 @@ export function ProblemStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
   return (
     <section className="card space-y-3">
       <StepHeader s={s} step="problem" title="What matters to you?">
-        Tell us what you care about for <b>“{s.room.title}”</b>. Think budget, timing, must-haves, deal-breakers.
+        Tell us what you care about for <b>“{s.room.title}”</b>. Think goals, limits, must-haves, deal-breakers.
       </StepHeader>
       <textarea
         className="input min-h-40"
-        placeholder="E.g. Somewhere quiet enough to talk. Under $30 each. Not pizza, I've had it twice this week."
+        placeholder={caseFor(s.room.use_case).entry}
         value={text}
         maxLength={4000}
         onChange={(e) => {
@@ -262,7 +263,7 @@ export function OptionsStage({ s, act, noteTyping }: { s: RoomState; act: Act; n
                 className="input"
                 value={v}
                 maxLength={500}
-                placeholder={i === 0 ? "E.g. The new Thai place" : "Another option"}
+                placeholder={i === 0 ? caseFor(s.room.use_case).option : "Another option"}
                 onChange={(e) => {
                   const next = [...items];
                   next[i] = e.target.value;
