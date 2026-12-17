@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { STAGES } from "@/lib/types";
 import { useRoom } from "./useRoom";
-import { ProblemStage, OptionsStage, PickStage, CompromiseStage, TiebreakStage, ResultStage, SharedProblem } from "./Stages";
+import { ProblemStage, OptionsStage, ReactStage, DiscussStage, CompromiseStage, TiebreakStage, ResultStage, SharedProblem } from "./Stages";
 import { People } from "./People";
 
 function useNow(ms = 30000) {
@@ -52,7 +52,7 @@ export function RoomView({ roomId }: { roomId: string }) {
    .filter((x) => !(x.key === "options" && room.options_source === "ai_all"));
 
   const participants = s.members.filter((m) => (room.stage === "tiebreak" ? true : m.role !== "tiebreaker"));
-  const stepKey: Record<string, string> = { problem: "problem", options: "options", pick: "pick1", compromise: "compromise" };
+  const stepKey: Record<string, string> = { problem: "problem", options: "options", pick: "react", discuss: "discuss_ready", compromise: "compromise" };
   const step = stepKey[room.stage];
   const doneCount = step ? (s.submitted[step] ?? []).length : 0;
   const typingNames = r.typing.map((id) => s.members.find((m) => m.id === id)?.display_name).filter(Boolean);
@@ -90,7 +90,7 @@ export function RoomView({ roomId }: { roomId: string }) {
       {step && room.stage !== "done" && (
         <div className="flex flex-wrap items-center gap-2 text-sm text-stone-600">
           <span>
-            {doneCount} of {participants.filter((m) => m.role !== "tiebreaker").length} have submitted
+            {doneCount} of {participants.filter((m) => m.role !== "tiebreaker").length} {room.stage === "discuss" ? "ready to decide" : "done"}
           </span>
           {room.mode === "live" && typingNames.length > 0 && (
             <span className="text-stone-500">· {typingNames.join(", ")} {typingNames.length > 1 ? "are" : "is"} typing…</span>
@@ -127,7 +127,8 @@ export function RoomView({ roomId }: { roomId: string }) {
 
       {room.stage === "problem" && <ProblemStage s={s} act={act} noteTyping={r.noteTyping} />}
       {room.stage === "options" && <OptionsStage s={s} act={act} noteTyping={r.noteTyping} />}
-      {room.stage === "pick" && <PickStage s={s} act={act} />}
+      {room.stage === "pick" && <ReactStage s={s} act={act} />}
+      {room.stage === "discuss" && <DiscussStage s={s} act={act} />}
       {room.stage === "compromise" && <CompromiseStage s={s} act={act} />}
       {room.stage === "tiebreak" && <TiebreakStage s={s} act={act} />}
       {room.stage === "done" && <ResultStage s={s} />}

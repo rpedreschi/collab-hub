@@ -78,7 +78,10 @@ function aliasMap(members: MemberRef[]) {
   const roster = members.map((m) => ({ alias: toAlias.get(m.id)!, name: m.name }));
   const ids = (aliases: string[]) =>
     [...new Set(aliases.map((a) => fromAlias.get(a.trim())).filter(Boolean) as string[])];
-  return { toAlias, fromAlias, roster, ids };
+  // Replace any alias the model left in prose ("M1") with the member's name.
+  const byAlias = new Map(roster.map((r) => [r.alias, r.name]));
+  const names = (text: string) => text.replace(/\bM(\d+)\b/g, (m) => byAlias.get(m) ?? m);
+  return { toAlias, fromAlias, roster, ids, names };
 }
 
 const SegmentSchema = z.object({
@@ -92,11 +95,8 @@ const ContributionSchema = z.object({
   kept: z.string().describe("One friendly sentence to this member: what we kept from your input"),
 });
 
-function mapSegments(
-  segs: z.infer<typeof SegmentSchema>[],
-  ids: (a: string[]) => string[],
-): Segment[] {
-  return segs.map((s) => ({ text: s.text.trim(), memberIds: ids(s.members) }));
+function mapSegments(segs: z.infer<typeof SegmentSchema>[], a: ReturnType<typeof aliasMap>): Segment[] {
+  return segs.map((s) => ({ text: a.names(s.text.trim()), memberIds: a.ids(s.members) }));
 }
 
 /** Ensure every member gets a contribution row, even if the model skipped one. */
@@ -108,7 +108,7 @@ function mapContributions(
   const byId = new Map<string, Contribution>();
   for (const r of rows) {
     const id = a.fromAlias.get(r.member.trim());
-    if (id && !byId.has(id)) byId.set(id, { memberId: id, points: r.points, kept: r.kept });
+    if (id && !byId.has(id)) byId.set(id, { memberId: id, points: r.points.map(a.names), kept: a.names(r.kept) });
   }
   return members.map(
     (m) => byId.get(m.id) ?? { memberId: m.id, points: [], kept: "Nothing specific this time." },
@@ -167,11 +167,11 @@ Private entries:
 ${data(args.entries.map((e) => ({ member: a.toAlias.get(e.member.id), text: e.text })))}`,
   );
 
-  const segments = mapSegments(out.segments, a.ids);
+  const segments = mapSegments(out.segments, a);
   return {
     segments,
     statement: segments.map((s) => s.text).join(" "),
-    conflicts: out.conflicts,
+    conflicts: out.conflicts.map(a.names),
     contributions: mapContributions(out.contributions, a, members),
   };
 }
@@ -241,6 +241,7 @@ export async function buildOptions(args: {
 Task: build the final list of options for the group to pick from.
 - Keep every distinct member option. Merge near-duplicates into one option and list every proposer in "mergedFrom"; "source" is the first proposer.
 - Then add ${aiRange} new options of your own with source "ai" and empty mergedFrom. AI options should help bridge the priorities in the problem statement.
+- Make your options concrete things the group could actually do or choose, not broad categories. If the problem statement lacks what you need to be specific (for example a location), say what is missing in the option's detail.
 - Every member gets a contribution entry: which of their options made it in (and what was merged), with a one-sentence "kept" note.`,
     `Shared problem statement: ${JSON.stringify(args.statement)}
 Members: ${JSON.stringify(a.roster)}
@@ -251,7 +252,7 @@ ${memberPart}`,
     const isAi = o.source.trim().toLowerCase() === "ai";
     const mergedFrom = a.ids(o.mergedFrom);
     const src = isAi ? "ai" : (a.fromAlias.get(o.source.trim()) ?? mergedFrom[0] ?? "ai");
-    return { text: o.text.trim(), detail: o.detail.trim(), source: src, mergedFrom: src === "ai" ? [] : mergedFrom };
+    return { text: o.text.trim(), detail: a.names(o.detail.trim()), source: src, mergedFrom: src === "ai" ? [] : mergedFrom };
   });
   return { options, contributions: mapContributions(out.contributions, a, args.members) };
 }
@@ -269,7 +270,9 @@ interface DecisionArgs {
   members: MemberRef[];
   priorities: Contribution[]; // from the problem merge, already shared with the room
   options: { id: string; text: string; detail?: string | null }[];
-  picks: { memberId: string; optionId: string; round: number }[];
+  picks: { memberId: string; optionId: string; round: number }[]; // tiebreakers (round 2)
+  reactions: { memberId: string; optionId: string; value: "love" | "fine" | "no" }[];
+  comments: { memberId: string; text: string }[];
   rejected?: { optionId: string; reasoning: string } | null;
 }
 
@@ -280,9 +283,14 @@ async function decide(args: DecisionArgs, kind: "recommend" | "final") {
 
   if (aiStubbed()) {
     const counts = new Map<string, number>();
-    args.picks.forEach((p) => counts.set(p.optionId, (counts.get(p.optionId) ?? 0) + 1));
+    args.reactions.forEach((r) => {
+      if (r.value !== "no") counts.set(r.optionId, (counts.get(r.optionId) ?? 0) + (r.value === "love" ? 2 : 1));
+    });
+    const vetoed = new Set(args.reactions.filter((r) => r.value === "no").map((r) => r.optionId));
+    const ranked = [...args.options].sort((x, y) => (counts.get(y.id) ?? 0) - (counts.get(x.id) ?? 0));
     const choice =
-      args.options.find((o) => o.id !== args.rejected?.optionId && !counts.has(o.id)) ??
+      ranked.find((o) => o.id !== args.rejected?.optionId && !vetoed.has(o.id)) ??
+      ranked.find((o) => o.id !== args.rejected?.optionId) ??
       args.options[0];
     const segments: Segment[] = [
       { text: `(stub) ${choice.text} looks like a fair middle ground.`, memberIds: args.members.map((m) => m.id) },
@@ -298,12 +306,12 @@ async function decide(args: DecisionArgs, kind: "recommend" | "final") {
   const task =
     kind === "recommend"
       ? `Task: the group is split. Recommend ONE compromise option.
-- Prefer the option that best covers everyone's stated priorities, not just the most popular pick. It may be an option nobody picked.
+- Each member reacted to every option with love, fine or no ("no" is a strong objection). Prefer an option nobody said "no" to that best covers everyone's priorities. Take the discussion into account.
 - Explain why in 2 to 5 short sentences, tagging each with the members whose priorities it serves.
-- Every member gets a contribution entry with a "kept" note saying how their priorities and pick shaped this.`
+- Every member gets a contribution entry with a "kept" note saying how their priorities, reactions and comments shaped this.`
       : `Task: the group rejected the compromise and is still split after a tiebreak. Make the FINAL call.
 - Be decisive and kind. Do not hedge or offer alternatives. Pick ONE option.
-- Weigh everyone's priorities and all picks (tiebreakers' picks are round 2).${args.rejected ? " The group already rejected the earlier compromise, so only choose it again if it is clearly still the best fit, and say why." : ""}
+- Weigh everyone's priorities, reactions (love / fine / no), the discussion, and the tiebreakers' picks (round 2).${args.rejected ? " The group already rejected the earlier compromise, so only choose it again if it is clearly still the best fit, and say why." : ""}
 - Explain in 2 to 5 short sentences, each tagged with the members whose priorities it serves.
 - Every member gets a contribution entry with a "kept" note.`;
 
@@ -316,13 +324,17 @@ Each member's priorities (from the shared problem merge):
 ${data(args.priorities.filter((p) => a.toAlias.has(p.memberId)).map((p) => ({ member: a.toAlias.get(p.memberId), priorities: p.points })))}
 Options:
 ${data(args.options.map((o) => ({ key: optKey.get(o.id), text: o.text, detail: o.detail ?? "" })))}
-Picks:
+Reactions:
+${JSON.stringify(args.reactions.filter((r) => a.toAlias.has(r.memberId)).map((r) => ({ member: a.toAlias.get(r.memberId), option: optKey.get(r.optionId), reaction: r.value })))}
+Tiebreaker picks:
 ${JSON.stringify(args.picks.filter((p) => a.toAlias.has(p.memberId)).map((p) => ({ member: a.toAlias.get(p.memberId), option: optKey.get(p.optionId), round: p.round })))}
+Discussion:
+${data(args.comments.filter((c) => a.toAlias.has(c.memberId)).map((c) => ({ member: a.toAlias.get(c.memberId), said: c.text })))}
 ${args.rejected ? `Rejected compromise: ${optKey.get(args.rejected.optionId)}` : ""}`,
   );
 
   const optionId = optFromKey.get(out.option.trim()) ?? args.options[0].id;
-  const segments = mapSegments(out.segments, a.ids);
+  const segments = mapSegments(out.segments, a);
   return {
     optionId,
     segments,
@@ -333,6 +345,67 @@ ${args.rejected ? `Rejected compromise: ${optKey.get(args.rejected.optionId)}` :
 
 export const recommend = (args: DecisionArgs) => decide(args, "recommend");
 export const finalCall = (args: DecisionArgs) => decide(args, "final");
+
+// ---------------------------------------------------------------- discussion summary
+
+const DiscussionSchema = z.object({
+  segments: z
+    .array(SegmentSchema)
+    .describe("2 to 5 short sentences: where the group agrees, where it is stuck. Tag each with the members it reflects"),
+  agree: z.array(z.string()).describe("Keys of options nobody objected to and at least one member loves, best first, e.g. ['O2']"),
+  question: z.string().describe("One short question for the group to talk through next"),
+  contributions: z.array(ContributionSchema),
+});
+
+/** Written when reactions are revealed: where the group agrees and what to talk about. */
+export async function summarizeReactions(args: {
+  statement: string;
+  members: MemberRef[];
+  options: { id: string; text: string; detail?: string | null }[];
+  reactions: { memberId: string; optionId: string; value: "love" | "fine" | "no" }[];
+}): Promise<{ segments: Segment[]; agree: string[]; question: string; contributions: Contribution[] }> {
+  const a = aliasMap(args.members);
+  const optKey = new Map(args.options.map((o, i) => [o.id, `O${i + 1}`]));
+  const optFromKey = new Map(args.options.map((o, i) => [`O${i + 1}`, o.id]));
+
+  if (aiStubbed()) {
+    const vetoed = new Set(args.reactions.filter((r) => r.value === "no").map((r) => r.optionId));
+    const agree = args.options
+      .filter((o) => !vetoed.has(o.id) && args.reactions.some((r) => r.optionId === o.id && r.value === "love"))
+      .map((o) => o.id);
+    return {
+      segments: [{ text: "(stub) Here is where everyone landed.", memberIds: args.members.map((m) => m.id) }],
+      agree,
+      question: "(stub) What would make one of these work for everyone?",
+      contributions: args.members.map((m) => ({ memberId: m.id, points: [], kept: "Stub mode." })),
+    };
+  }
+
+  const out = await callClaude(
+    DiscussionSchema,
+    `${DATA_RULES}
+
+Task: everyone has privately reacted to each option with love, fine or no ("no" is a strong objection). The reactions are now revealed to the group.
+Help them deliberate:
+- In 2 to 5 short sentences, say where they agree, where they are stuck, and what is driving the disagreement (link it to their priorities). Tag each sentence with the members it reflects.
+- List the options still in play (nobody said "no", at least one "love"), best first.
+- Ask ONE short, concrete question that would help them narrow it down.
+- Every member gets a contribution entry with a "kept" note on how their reactions shaped this summary.`,
+    `Shared problem statement: ${JSON.stringify(args.statement)}
+Members: ${JSON.stringify(a.roster)}
+Options:
+${data(args.options.map((o) => ({ key: optKey.get(o.id), text: o.text, detail: o.detail ?? "" })))}
+Reactions:
+${JSON.stringify(args.reactions.filter((r) => a.toAlias.has(r.memberId)).map((r) => ({ member: a.toAlias.get(r.memberId), option: optKey.get(r.optionId), reaction: r.value })))}`,
+  );
+
+  return {
+    segments: mapSegments(out.segments, a),
+    agree: out.agree.map((k) => optFromKey.get(k.trim())).filter(Boolean) as string[],
+    question: a.names(out.question.trim()),
+    contributions: mapContributions(out.contributions, a, args.members),
+  };
+}
 
 // ---------------------------------------------------------------- nomination advice
 

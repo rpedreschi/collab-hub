@@ -34,6 +34,9 @@ const Action = z.discriminatedUnion("type", [
   z.object({ type: z.literal("submit_problem"), text: z.string().trim().min(1).max(4000) }),
   z.object({ type: z.literal("submit_options"), texts: z.array(z.string().trim().min(1).max(500)).max(10) }),
   z.object({ type: z.literal("pick"), optionId: z.string().uuid() }),
+  z.object({ type: z.literal("react"), optionId: z.string().uuid(), value: z.enum(["love", "fine", "no"]) }),
+  z.object({ type: z.literal("comment"), text: z.string().trim().min(1).max(1000) }),
+  z.object({ type: z.literal("ready"), ready: z.boolean() }),
   z.object({ type: z.literal("respond_compromise"), accept: z.boolean() }),
   z.object({ type: z.literal("invite"), email: z.string().email().optional().or(z.literal("")), name: z.string().max(60).optional() }),
   z.object({ type: z.literal("tiebreak_done") }),
@@ -110,9 +113,41 @@ async function handle(db: Db, room: RoomRow, me: MemberRow, members: MemberRow[]
       await markSubmitted(db, room.id, me.id, "options");
       return;
     }
+    case "react": {
+      requireStage(room, "pick", "discuss");
+      if (!participant) throw new HttpError(403, "Tiebreakers pick one option instead.");
+      const { data: opts } = await db.from("options").select("id").eq("room_id", room.id);
+      if (!(opts ?? []).some((o) => o.id === a.optionId)) throw new HttpError(400, "That option isn't in this room.");
+      await db.from("reactions").upsert(
+        { room_id: room.id, member_id: me.id, option_id: a.optionId, value: a.value, updated_at: new Date().toISOString() },
+        { onConflict: "room_id,member_id,option_id" },
+      );
+      // Done reacting once every option has a reaction.
+      const { count } = await db
+        .from("reactions")
+        .select("option_id", { count: "exact", head: true })
+        .eq("room_id", room.id)
+        .eq("member_id", me.id);
+      if ((count ?? 0) >= (opts ?? []).length) await markSubmitted(db, room.id, me.id, "react");
+      return;
+    }
+    case "comment": {
+      requireStage(room, "discuss", "compromise", "tiebreak");
+      await db.from("comments").insert({ room_id: room.id, member_id: me.id, text: a.text });
+      return;
+    }
+    case "ready": {
+      requireStage(room, "discuss");
+      if (!participant) throw new HttpError(403, "Only original members do this.");
+      if (a.ready) await markSubmitted(db, room.id, me.id, "discuss_ready");
+      else
+        await db.from("submissions").delete().eq("room_id", room.id).eq("member_id", me.id).eq("step", "discuss_ready");
+      return;
+    }
     case "pick": {
-      const round = participant ? 1 : 2;
-      requireStage(room, participant ? "pick" : "tiebreak");
+      if (participant) throw new HttpError(400, "React to each option instead.");
+      const round = 2;
+      requireStage(room, "tiebreak");
       const { data: opt } = await db.from("options").select("id").eq("id", a.optionId).eq("room_id", room.id).maybeSingle();
       if (!opt) throw new HttpError(400, "That option isn't in this room.");
       await db.from("picks").upsert(

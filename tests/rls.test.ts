@@ -86,6 +86,11 @@ describe.skipIf(!enabled)("RLS privacy", () => {
       { room_id: roomId, member_id: rMember, option_id: optA, round: 1 },
       { room_id: roomId, member_id: aMember, option_id: optB, round: 1 },
     ]);
+    const { error: reactErr } = await admin.from("reactions").insert([
+      { room_id: roomId, member_id: rMember, option_id: optA, value: "love" },
+      { room_id: roomId, member_id: aMember, option_id: optA, value: "no" },
+    ]);
+    if (reactErr) throw reactErr;
   });
 
   afterAll(async () => {
@@ -105,13 +110,17 @@ describe.skipIf(!enabled)("RLS privacy", () => {
     expect(a!.map((x) => x.text)).toEqual(["andy option"]);
   });
 
-  it("picks are hidden until reveal, then visible", async () => {
+  it("picks and reactions are hidden until reveal, then visible", async () => {
     const { data: before } = await andy.from("picks").select("member_id").eq("room_id", roomId);
     expect(before!.map((p) => p.member_id)).toEqual([aMember]);
+    const { data: rBefore } = await andy.from("reactions").select("member_id").eq("room_id", roomId);
+    expect(rBefore!.map((p) => p.member_id)).toEqual([aMember]);
 
     await admin.from("rooms").update({ stage: "compromise", picks_revealed_at: new Date().toISOString() }).eq("id", roomId);
     const { data: after } = await andy.from("picks").select("member_id").eq("room_id", roomId);
     expect(after!.map((p) => p.member_id).sort()).toEqual([rMember, aMember].sort());
+    const { data: rAfter } = await andy.from("reactions").select("member_id").eq("room_id", roomId);
+    expect(rAfter!.map((p) => p.member_id).sort()).toEqual([rMember, aMember].sort());
   });
 
   it("problem entries stay private even after reveal", async () => {
@@ -122,8 +131,10 @@ describe.skipIf(!enabled)("RLS privacy", () => {
   it("outsiders see nothing", async () => {
     const { data: rooms } = await outsider.from("rooms").select("id").eq("id", roomId);
     const { data: picks } = await outsider.from("picks").select("member_id").eq("room_id", roomId);
+    const { data: reactions } = await outsider.from("reactions").select("member_id").eq("room_id", roomId);
     expect(rooms).toEqual([]);
     expect(picks).toEqual([]);
+    expect(reactions).toEqual([]);
   });
 
   it("members can't write directly (server only)", async () => {
@@ -131,6 +142,9 @@ describe.skipIf(!enabled)("RLS privacy", () => {
     const { data } = await admin.from("picks").select("option_id").eq("member_id", aMember).single();
     expect(error || data!.option_id === optB).toBeTruthy();
     expect(data!.option_id).toBe(optB);
+    await andy.from("reactions").update({ value: "love" }).eq("member_id", aMember);
+    const { data: react } = await admin.from("reactions").select("value").eq("member_id", aMember).single();
+    expect(react!.value).toBe("no");
     const { error: stageErr } = await andy.from("rooms").update({ stage: "done" }).eq("id", roomId);
     const { data: room } = await admin.from("rooms").select("stage").eq("id", roomId).single();
     expect(stageErr || room!.stage === "compromise").toBeTruthy();

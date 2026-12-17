@@ -2,11 +2,13 @@ import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { stepFor, type MemberRow, type RoomRow } from "@/lib/engine";
 import type {
+  DiscussionPayload,
   OptionsPayload,
   ProblemPayload,
   RecommendPayload,
   RoomResult,
   NominationAdvicePayload,
+  ReactionValue,
 } from "@/lib/types";
 
 // Builds everything one member may see about a room. It uses the member's own
@@ -14,7 +16,12 @@ import type {
 // entries are never in this payload.
 
 export interface RoomState {
-  room: RoomRow & { last_error: string | null; result: RoomResult | null; use_case: string };
+  room: RoomRow & {
+    last_error: string | null;
+    result: RoomResult | null;
+    use_case: string;
+    picks_revealed_at: string | null;
+  };
   me: MemberRow;
   members: Pick<MemberRow, "id" | "display_name" | "role" | "color" | "joined_at">[];
   submitted: Record<string, string[]>; // step -> member ids
@@ -24,10 +31,13 @@ export interface RoomState {
     options?: { id: string; payload: OptionsPayload };
     recommend?: { id: string; payload: RecommendPayload };
     final?: { id: string; payload: RecommendPayload };
+    discussion?: { id: string; payload: DiscussionPayload };
   };
   options: { id: string; text: string; detail: string | null; source: string; merged_from: string[] }[];
-  mine: { problem: string | null; options: string[]; picks: Record<number, string> };
+  mine: { problem: string | null; options: string[]; picks: Record<number, string>; reactions: Record<string, ReactionValue> };
   picks: { member_id: string; option_id: string; round: number }[]; // only revealed ones (RLS)
+  reactions: { member_id: string; option_id: string; value: ReactionValue }[]; // own + revealed (RLS)
+  comments: { id: string; member_id: string; text: string; created_at: string }[];
   compromiseResponses: { member_id: string; accept: boolean }[];
   invites: { id: string; token: string; email: string | null; name: string | null; role: string; status: string }[];
   nominations: {
@@ -50,7 +60,7 @@ export async function loadRoomState(
   const { data: room } = await supabase.from("rooms").select("*").eq("id", roomId).maybeSingle();
   if (!room) return null; // not a member (RLS) or doesn't exist
 
-  const [members, subs, outputs, options, problem, optSubs, picks, invites, noms, votes] =
+  const [members, subs, outputs, options, problem, optSubs, picks, invites, noms, votes, reactions, comments] =
     await Promise.all([
       supabase.from("members").select("*").eq("room_id", roomId).order("joined_at"),
       supabase.from("submissions").select("member_id, step").eq("room_id", roomId),
@@ -62,6 +72,8 @@ export async function loadRoomState(
       supabase.from("invites").select("id, token, email, name, role, status").eq("room_id", roomId).order("created_at"),
       supabase.from("nominations").select("*").eq("room_id", roomId).order("created_at"),
       supabase.from("nomination_votes").select("nomination_id, member_id, approve"),
+      supabase.from("reactions").select("member_id, option_id, value").eq("room_id", roomId),
+      supabase.from("comments").select("id, member_id, text, created_at").eq("room_id", roomId).order("created_at"),
     ]);
 
   const memberRows = (members.data ?? []) as MemberRow[];
@@ -73,7 +85,7 @@ export async function loadRoomState(
 
   const out: RoomState["outputs"] = {};
   for (const o of outputs.data ?? []) {
-    if (o.kind in { problem: 1, options: 1, recommend: 1, final: 1 })
+    if (o.kind in { problem: 1, options: 1, recommend: 1, final: 1, discussion: 1 })
       (out as Record<string, unknown>)[o.kind] = { id: o.id, payload: o.payload };
   }
 
@@ -112,8 +124,13 @@ export async function loadRoomState(
       problem: (problem.data ?? []).find((p) => p.member_id === me.id)?.text ?? null,
       options: (optSubs.data ?? []).filter((o) => o.member_id === me.id).map((o) => o.text),
       picks: myPicks,
+      reactions: Object.fromEntries(
+        (reactions.data ?? []).filter((r) => r.member_id === me.id).map((r) => [r.option_id, r.value]),
+      ),
     },
     picks: picks.data ?? [],
+    reactions: reactions.data ?? [],
+    comments: comments.data ?? [],
     compromiseResponses,
     invites: inviteRows,
     nominations: (noms.data ?? []).map((n) => ({

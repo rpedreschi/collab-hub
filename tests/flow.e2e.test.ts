@@ -106,7 +106,7 @@ describe("full decision flow", () => {
     for (const id of userIds) await admin.auth.admin.deleteUser(id);
   });
 
-  it("runs problem -> options -> split -> compromise -> reject -> tiebreak -> final call", async () => {
+  it("runs problem -> options -> react -> discuss -> compromise -> reject -> tiebreak -> final call", async () => {
     // Create (Rachel) and join (Andy via the group link)
     const created = await rachel.api("/api/rooms", {
       title: "Where should we eat Friday?",
@@ -141,15 +141,29 @@ describe("full decision flow", () => {
     expect(s.options.some((o: { source: string }) => o.source === "ai")).toBe(true);
     expect(s.outputs.options.payload.contributions).toHaveLength(2);
 
-    // Split picks
+    // React: Rachel loves 0 and vetoes 1, Andy the reverse; everything else "fine" -> split
     const opts = s.options as { id: string; text: string }[];
-    await rachel.act({ type: "pick", optionId: opts[0].id });
+    const reactAll = async (p: Person, love: string, no: string) => {
+      for (const o of opts)
+        await p.act({ type: "react", optionId: o.id, value: o.id === love ? "love" : o.id === no ? "no" : "fine" });
+    };
+    await reactAll(rachel, opts[0].id, opts[1].id);
     const beforeReveal = await andy.state();
-    expect(beforeReveal.picks.every((p: { member_id: string }) => p.member_id === beforeReveal.me.id)).toBe(true);
-    await andy.act({ type: "pick", optionId: opts[1].id });
+    expect(beforeReveal.reactions.every((r: { member_id: string }) => r.member_id === beforeReveal.me.id)).toBe(true);
+    await reactAll(andy, opts[1].id, opts[0].id);
+
+    // Reveal + discuss
+    s = await waitForStage(andy, "discuss");
+    expect(s.reactions).toHaveLength(opts.length * 2); // everyone's reactions revealed now
+    expect(s.outputs.discussion.payload.contributions).toHaveLength(2);
+    expect(s.outputs.discussion.payload.question).toBeTruthy();
+    await andy.act({ type: "comment", text: "I really need something spicy tonight." });
+    s = await rachel.state();
+    expect(s.comments).toHaveLength(1);
+    await rachel.act({ type: "ready", ready: true });
+    await andy.act({ type: "ready", ready: true });
 
     s = await waitForStage(andy, "compromise");
-    expect(s.picks).toHaveLength(2); // revealed now
     expect(s.outputs.recommend.payload.contributions).toHaveLength(2);
 
     // Andy rejects -> tiebreak
@@ -161,7 +175,7 @@ describe("full decision flow", () => {
     await tess.api(`/api/invites/${inv.invite.token}`, { displayName: "Tess" });
     const ts = await tess.state();
     expect(ts.me.role).toBe("tiebreaker");
-    expect(ts.picks).toHaveLength(0); // can't see the earlier picks
+    expect(ts.reactions).toHaveLength(0); // joined after the reveal: can't see reactions
     expect(ts.outputs.problem).toBeTruthy();
 
     await rachel.act({ type: "tiebreak_done" });

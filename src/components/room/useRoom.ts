@@ -14,6 +14,8 @@ const TABLES_WITH_ROOM_ID = [
   "invites",
   "nominations",
   "compromise_responses",
+  "reactions",
+  "comments",
 ];
 
 /** Loads room state, keeps it live with Realtime, and tracks presence/typing. */

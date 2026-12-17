@@ -1,4 +1,4 @@
-export type Stage = "problem" | "options" | "pick" | "compromise" | "tiebreak" | "done";
+export type Stage = "problem" | "options" | "pick" | "discuss" | "compromise" | "tiebreak" | "done";
 export type Mode = "live" | "async";
 export type AddPolicy = "direct" | "nominate";
 export type OptionsSource = "fill" | "ai_all";
@@ -7,7 +7,8 @@ export type Role = "creator" | "member" | "tiebreaker";
 export const STAGES: { key: Stage; label: string }[] = [
   { key: "problem", label: "Problem" },
   { key: "options", label: "Options" },
-  { key: "pick", label: "Pick" },
+  { key: "pick", label: "React" },
+  { key: "discuss", label: "Discuss" },
   { key: "compromise", label: "Compromise" },
   { key: "tiebreak", label: "Tiebreak" },
   { key: "done", label: "Decided" },
@@ -77,6 +78,16 @@ export interface RecommendPayload {
   contributions: Contribution[];
   missing?: string[];
 }
+
+export interface DiscussionPayload {
+  segments: Segment[]; // where the group agrees / is stuck, attributed
+  agree: string[]; // option ids still in play, best first
+  question: string; // what to talk about next
+  contributions: Contribution[];
+  missing?: string[];
+}
+
+export type ReactionValue = "love" | "fine" | "no";
 
 export interface NominationAdvicePayload {
   nominationId: string;

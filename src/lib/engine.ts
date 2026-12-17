@@ -1,10 +1,11 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { buildOptions, finalCall, mergeProblem, recommend, type MemberRef } from "@/lib/ai";
-import { tallyPicks } from "@/lib/tally";
+import { buildOptions, finalCall, mergeProblem, recommend, summarizeReactions, type MemberRef } from "@/lib/ai";
+import { favourites, tallyPicks, tallyReactions, type Reaction } from "@/lib/tally";
 import type {
   Contribution,
+  DiscussionPayload,
   ProblemPayload,
   RecommendPayload,
   ResolveMethod,
@@ -50,7 +51,9 @@ export function stepFor(stage: Stage, role: MemberRow["role"]): string | null {
     case "options":
       return "options";
     case "pick":
-      return "pick1";
+      return "react";
+    case "discuss":
+      return "discuss_ready";
     case "compromise":
       return "compromise";
     case "tiebreak":
@@ -285,36 +288,60 @@ async function fromOptions(ctx: Ctx, reason: StageLogEntry["reason"]) {
 async function decisionInputs(ctx: Ctx) {
   const { db, room } = ctx;
   const problem = (await latestOutput(db, room.id, "problem"))?.payload as ProblemPayload | undefined;
-  const [{ data: options }, { data: picks }] = await Promise.all([
+  const [{ data: options }, { data: picks }, { data: reactions }, { data: comments }] = await Promise.all([
     db.from("options").select("id, text, detail").eq("room_id", room.id).order("position"),
     db.from("picks").select("member_id, option_id, round").eq("room_id", room.id),
+    db.from("reactions").select("member_id, option_id, value").eq("room_id", room.id),
+    db.from("comments").select("member_id, text").eq("room_id", room.id).order("created_at"),
   ]);
+  const participants = new Set(ctx.members.filter(isParticipant).map((m) => m.id));
   return {
     statement: problem?.statement ?? room.title,
     priorities: (problem?.contributions ?? []) as Contribution[],
     options: options ?? [],
     picks: (picks ?? []).map((p) => ({ memberId: p.member_id, optionId: p.option_id, round: p.round })),
+    reactions: (reactions ?? [])
+      .filter((r) => participants.has(r.member_id))
+      .map((r): Reaction => ({ memberId: r.member_id, optionId: r.option_id, value: r.value })),
+    comments: (comments ?? []).map((c) => ({ memberId: c.member_id, text: c.text })),
   };
 }
 
+/** Everyone has reacted: reveal, then discuss (or finish if it's already unanimous). */
 async function fromPick(ctx: Ctx, reason: StageLogEntry["reason"]) {
   const { db, room } = ctx;
   const now = new Date().toISOString();
   const inputs = await decisionInputs(ctx);
-  const round1 = inputs.picks.filter((p) => p.round === 1);
-  const outcome = tallyPicks(round1.map((p) => p.optionId));
-
-  if (outcome.kind !== "split") {
-    await finish(ctx, reason, { optionId: outcome.optionId, method: outcome.kind, tally: outcome.tally }, {
-      picks_revealed_at: now,
-    });
+  if (inputs.options.length === 0) throw new Error("No options to react to.");
+  const outcome = tallyReactions(inputs.reactions, inputs.options.map((o) => o.id));
+  if (outcome.kind === "unanimous") {
+    await finish(ctx, reason, { optionId: outcome.optionId, method: "unanimous", tally: outcome.tally }, { picks_revealed_at: now });
     return;
   }
-  if (inputs.options.length === 0) throw new Error("No options to choose from.");
-  const rec = await recommend({ ...inputs, members: ctx.members.filter(isParticipant).map(ref), picks: round1 });
+  const summary = await summarizeReactions({
+    statement: inputs.statement,
+    members: ctx.members.filter(isParticipant).map(ref),
+    options: inputs.options,
+    reactions: inputs.reactions,
+  });
+  const payload: DiscussionPayload = { ...summary, missing: missingFor(ctx) };
+  await saveOutput(db, room.id, "discussion", payload);
+  await moveTo(ctx, "discuss", reason, { picks_revealed_at: now });
+}
+
+/** Everyone is ready to decide: agreement wins, otherwise the AI suggests a compromise. */
+async function fromDiscuss(ctx: Ctx, reason: StageLogEntry["reason"]) {
+  const { db, room } = ctx;
+  const inputs = await decisionInputs(ctx);
+  const outcome = tallyReactions(inputs.reactions, inputs.options.map((o) => o.id));
+  if (outcome.kind !== "split") {
+    await finish(ctx, reason, { optionId: outcome.optionId, method: outcome.kind, tally: outcome.tally });
+    return;
+  }
+  const rec = await recommend({ ...inputs, members: ctx.members.filter(isParticipant).map(ref) });
   const payload: RecommendPayload = { ...rec, missing: missingFor(ctx) };
   await saveOutput(db, room.id, "recommend", payload);
-  await moveTo(ctx, "compromise", reason, { picks_revealed_at: now });
+  await moveTo(ctx, "compromise", reason);
 }
 
 async function fromCompromise(ctx: Ctx, reason: StageLogEntry["reason"]) {
@@ -325,7 +352,7 @@ async function fromCompromise(ctx: Ctx, reason: StageLogEntry["reason"]) {
     return;
   }
   const inputs = await decisionInputs(ctx);
-  const tally = tallyPicks(inputs.picks.filter((p) => p.round === 1).map((p) => p.optionId)).tally;
+  const tally = tallyReactions(inputs.reactions, inputs.options.map((o) => o.id)).tally;
   await finish(ctx, reason, {
     optionId: payload?.optionId ?? null,
     method: "ai_recommendation",
@@ -338,8 +365,9 @@ async function fromTiebreak(ctx: Ctx, reason: StageLogEntry["reason"]) {
   const { db, room } = ctx;
   const now = new Date().toISOString();
   const inputs = await decisionInputs(ctx);
-  // Combine everyone's latest pick: original members' round 1 + tiebreakers' round 2.
-  const outcome = tallyPicks(inputs.picks.map((p) => p.optionId));
+  // Combine each member's single favourite (their only "love") with the tiebreakers' picks.
+  const votes = [...favourites(inputs.reactions).values(), ...inputs.picks.filter((p) => p.round === 2).map((p) => p.optionId)];
+  const outcome = tallyPicks(votes);
   const hadTiebreakers = inputs.picks.some((p) => p.round === 2);
 
   if (hadTiebreakers && outcome.kind !== "split") {
@@ -390,6 +418,9 @@ export async function advance(roomId: string, opts: { force?: boolean } = {}): P
         break;
       case "pick":
         await fromPick(ctx, r.reason);
+        break;
+      case "discuss":
+        await fromDiscuss(ctx, r.reason);
         break;
       case "compromise":
         await fromCompromise(ctx, r.reason);

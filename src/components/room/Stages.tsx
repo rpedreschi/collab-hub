@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import type { RoomState } from "@/lib/state";
-import { METHOD_LABEL, type RecommendPayload } from "@/lib/types";
+import { METHOD_LABEL, type ReactionValue, type RecommendPayload } from "@/lib/types";
 import { AttributedText, Contributions, Dots } from "./Attribution";
 import type { Action } from "./useRoom";
 import { colorFor } from "./colors";
@@ -13,9 +13,9 @@ const PRIVATE_NOTE = "🔒 Only you see what you write. Others only see the AI's
 // ---------------------------------------------------------------- shared bits
 
 /** "Step 2 of 3" for the main steps; compromise and tiebreak are extra rounds. */
-function stepLabel(s: RoomState, key: "problem" | "options" | "pick" | "extra"): string {
+function stepLabel(s: RoomState, key: "problem" | "options" | "pick" | "discuss" | "extra"): string {
   if (key === "extra") return "Extra round";
-  const steps = ["problem", ...(s.room.options_source === "ai_all" ? [] : ["options"]), "pick"];
+  const steps = ["problem", ...(s.room.options_source === "ai_all" ? [] : ["options"]), "pick", "discuss"];
   return `Step ${steps.indexOf(key) + 1} of ${steps.length}`;
 }
 
@@ -249,7 +249,7 @@ function OptionList({
   return (
     <ul className="space-y-2">
       {s.options.map((o) => {
-        const pickers = showPicks ? s.picks.filter((p) => p.option_id === o.id) : [];
+        const pickers = showPicks ? s.picks.filter((p) => p.option_id === o.id && p.round === 2) : [];
         const isSel = selected === o.id;
         const isHi = highlight === o.id;
         return (
@@ -267,6 +267,7 @@ function OptionList({
                 {isHi && !isSel && <span className="text-xs font-semibold">★</span>}
               </div>
               {o.detail && <div className="mt-0.5 text-sm text-stone-600">{o.detail}</div>}
+              {showPicks && <ReactionChips s={s} optionId={o.id} />}
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 <SourceTag s={s} source={o.source} mergedFrom={o.merged_from} />
                 {pickers.length > 0 && (
@@ -302,35 +303,234 @@ function OptionsAttribution({ s }: { s: RoomState }) {
   return <Contributions contributions={p.contributions} members={s.members} meId={s.me.id} missing={p.missing} />;
 }
 
-export function PickStage({ s, act }: { s: RoomState; act: Act }) {
-  const round = s.me.role === "tiebreaker" ? 2 : 1;
-  const [sel, setSel] = useState<string | undefined>(s.mine.picks[round]);
-  const [busy, setBusy] = useState(false);
-  const submitted = !!s.mine.picks[round];
+const REACTIONS: { value: ReactionValue; emoji: string; label: string }[] = [
+  { value: "love", emoji: "👍", label: "Love it" },
+  { value: "fine", emoji: "👌", label: "Fine" },
+  { value: "no", emoji: "👎", label: "No" },
+];
+const EMOJI: Record<ReactionValue, string> = { love: "👍", fine: "👌", no: "👎" };
 
-  if (s.me.role === "tiebreaker") return <Waiting>The group is picking.</Waiting>;
+/** Everyone's reactions to one option, once revealed. */
+function ReactionChips({ s, optionId }: { s: RoomState; optionId: string }) {
+  const rs = s.reactions.filter((r) => r.option_id === optionId && (s.room.picks_revealed_at || r.member_id === s.me.id));
+  if (!rs.length) return null;
+  const order: ReactionValue[] = ["love", "fine", "no"];
+  return (
+    <div className="mt-2 flex flex-wrap gap-1">
+      {[...rs]
+        .sort((a, b) => order.indexOf(a.value) - order.indexOf(b.value))
+        .map((r) => {
+          const m = s.members.find((x) => x.id === r.member_id);
+          if (!m) return null;
+          return (
+            <span
+              key={r.member_id}
+              className="rounded-full px-2 py-0.5 text-xs"
+              style={{ background: colorFor(m.color).soft, color: colorFor(m.color).solid }}
+            >
+              {EMOJI[r.value]} {m.id === s.me.id ? "You" : m.display_name}
+            </span>
+          );
+        })}
+    </div>
+  );
+}
+
+/** Love / Fine / No buttons. Saves on tap. */
+function ReactButtons({
+  value,
+  onChange,
+  disabled,
+}: {
+  value?: ReactionValue;
+  onChange: (v: ReactionValue) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="mt-3 grid grid-cols-3 gap-2">
+      {REACTIONS.map((r) => (
+        <button
+          key={r.value}
+          disabled={disabled}
+          onClick={() => onChange(r.value)}
+          className={`rounded-xl border px-2 py-2 text-sm transition ${
+            value === r.value ? "border-stone-900 bg-stone-900 text-white" : "border-stone-200 bg-white text-stone-700"
+          }`}
+        >
+          {r.emoji} {r.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function useMyReactions(s: RoomState, act: Act) {
+  const [mine, setMine] = useState<Record<string, ReactionValue>>(s.mine.reactions);
+  const set = async (optionId: string, value: ReactionValue) => {
+    const prev = mine[optionId];
+    setMine((m) => ({ ...m, [optionId]: value }));
+    const r = await act({ type: "react", optionId, value });
+    if (!r.ok) setMine((m) => ({ ...m, [optionId]: prev }));
+  };
+  return [mine, set] as const;
+}
+
+export function ReactStage({ s, act }: { s: RoomState; act: Act }) {
+  const [mine, react] = useMyReactions(s, act);
+  if (s.me.role === "tiebreaker") return <Waiting>The group is reacting to the options.</Waiting>;
+  const answered = s.options.filter((o) => mine[o.id]).length;
+  const allDone = answered === s.options.length;
+
   return (
     <section className="space-y-3">
       <div className="card space-y-2">
-        <StepHeader s={s} step="pick" title="Which one do you want?">
-          Tap your favorite, then submit. 🔒 Nobody sees anyone&apos;s pick until everyone has chosen.
+        <StepHeader s={s} step="pick" title="How do you feel about each option?">
+          Tap 👍 Love it, 👌 Fine or 👎 No for every option. 👎 means &ldquo;I really don&apos;t want this.&rdquo; 🔒 Nobody
+          sees anyone&apos;s reactions until everyone is done.
         </StepHeader>
-        <NextUp>if you all agree, or most of you do, that&apos;s the decision. If not, the AI suggests a compromise.</NextUp>
+        <NextUp>everyone&apos;s reactions are shown together, the AI sums up where you agree, and you talk it over.</NextUp>
         <OptionsAttribution s={s} />
       </div>
-      <OptionList s={s} selected={sel} onSelect={setSel} />
-      <button
-        className="btn-primary sticky bottom-4 w-full shadow-lg"
-        disabled={busy || !sel || sel === s.mine.picks[round]}
-        onClick={async () => {
-          setBusy(true);
-          await act({ type: "pick", optionId: sel });
-          setBusy(false);
-        }}
+      {s.options.map((o) => (
+        <div key={o.id} className="card">
+          <div className="font-medium">{o.text}</div>
+          {o.detail && <div className="mt-0.5 text-sm text-stone-600">{o.detail}</div>}
+          <div className="mt-1">
+            <SourceTag s={s} source={o.source} mergedFrom={o.merged_from} />
+          </div>
+          <ReactButtons value={mine[o.id]} onChange={(v) => react(o.id, v)} />
+        </div>
+      ))}
+      <div
+        className={`sticky bottom-4 rounded-2xl p-3 text-center text-sm shadow-lg ${
+          allDone ? "bg-stone-900 text-white" : "bg-white text-stone-700"
+        }`}
       >
-        {submitted ? (sel === s.mine.picks[round] ? "Pick submitted ✓" : "Change my pick") : "Submit my pick"}
-      </button>
+        {allDone
+          ? "All set ✓ Waiting for the others. You can still change your answers."
+          : `${answered} of ${s.options.length} answered`}
+      </div>
     </section>
+  );
+}
+
+export function DiscussStage({ s, act }: { s: RoomState; act: Act }) {
+  const [mine, react] = useMyReactions(s, act);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const d = s.outputs.discussion?.payload;
+  const participant = s.me.role !== "tiebreaker";
+  const ready = (s.submitted.discuss_ready ?? []).includes(s.me.id);
+  const participants = s.members.filter((m) => m.role !== "tiebreaker");
+  const readyCount = (s.submitted.discuss_ready ?? []).length;
+
+  // Options still in play first (per the AI), then by score; vetoed ones last.
+  const score = (id: string) =>
+    s.reactions.filter((r) => r.option_id === id).reduce((n, r) => n + (r.value === "love" ? 2 : r.value === "fine" ? 1 : 0), 0);
+  const vetoed = (id: string) => s.reactions.some((r) => r.option_id === id && r.value === "no");
+  const inPlay = d?.agree ?? [];
+  const ordered = [...s.options].sort((a, b) => {
+    const rank = (id: string) => (inPlay.includes(id) ? inPlay.indexOf(id) : 100 + (vetoed(id) ? 100 : 0) - score(id));
+    return rank(a.id) - rank(b.id);
+  });
+
+  return (
+    <div className="space-y-4">
+      <div className="card space-y-2">
+        <StepHeader s={s} step="discuss" title="Here's where everyone landed">
+          Everyone&apos;s reactions are in. Talk it over, change your reactions if you&apos;ve changed your mind, then tap
+          &ldquo;I&apos;m ready to decide&rdquo;.
+        </StepHeader>
+        {d && (
+          <div className="space-y-2 pt-1">
+            <AttributedText segments={d.segments} members={s.members} />
+            {d.question && (
+              <div className="rounded-xl bg-violet-50 p-3 text-sm text-violet-900">
+                <b>Worth talking about:</b> {d.question}
+              </div>
+            )}
+            <Contributions contributions={d.contributions} members={s.members} meId={s.me.id} missing={d.missing} />
+          </div>
+        )}
+      </div>
+
+      <section className="space-y-2">
+        {ordered.map((o) => {
+          const out = vetoed(o.id);
+          return (
+            <div key={o.id} className={`card ${out ? "opacity-70" : ""}`}>
+              <div className="flex items-start justify-between gap-2">
+                <div className="font-medium">{o.text}</div>
+                {inPlay.includes(o.id) && (
+                  <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-800">In the running</span>
+                )}
+                {out && <span className="shrink-0 rounded-full bg-stone-100 px-2 py-0.5 text-xs text-stone-600">Someone said no</span>}
+              </div>
+              {o.detail && <div className="mt-0.5 text-sm text-stone-600">{o.detail}</div>}
+              <ReactionChips s={s} optionId={o.id} />
+              {participant && !ready && <ReactButtons value={mine[o.id]} onChange={(v) => react(o.id, v)} />}
+            </div>
+          );
+        })}
+      </section>
+
+      <section className="card space-y-3">
+        <h3 className="font-semibold">Talk it over</h3>
+        {s.comments.length === 0 && (
+          <p className="text-sm text-stone-500">Say why you said no, or make the case for something.</p>
+        )}
+        <ul className="space-y-2">
+          {s.comments.map((c) => {
+            const m = s.members.find((x) => x.id === c.member_id);
+            return (
+              <li key={c.id} className="text-sm">
+                <span className="font-medium" style={{ color: m ? colorFor(m.color).solid : undefined }}>
+                  {m?.id === s.me.id ? "You" : (m?.display_name ?? "Someone")}:
+                </span>{" "}
+                <span className="whitespace-pre-wrap text-stone-800">{c.text}</span>
+              </li>
+            );
+          })}
+        </ul>
+        <form
+          className="flex gap-2"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!text.trim()) return;
+            setBusy(true);
+            const r = await act({ type: "comment", text });
+            setBusy(false);
+            if (r.ok) setText("");
+          }}
+        >
+          <input
+            className="input"
+            placeholder="Add to the discussion…"
+            maxLength={1000}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+          <button className="btn-secondary shrink-0 px-4" disabled={busy || !text.trim()}>
+            Send
+          </button>
+        </form>
+      </section>
+
+      {participant && (
+        <div className="sticky bottom-4 space-y-1 rounded-2xl bg-white p-3 shadow-lg">
+          <button
+            className={ready ? "btn-secondary w-full" : "btn-primary w-full"}
+            onClick={() => act({ type: "ready", ready: !ready })}
+          >
+            {ready ? "Ready ✓ (tap to keep talking)" : "I'm ready to decide"}
+          </button>
+          <p className="text-center text-xs text-stone-500">
+            {readyCount} of {participants.length} ready. Then: if one option comes out on top, that&apos;s the answer. If
+            not, the AI suggests a compromise.
+          </p>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -363,7 +563,8 @@ export function CompromiseStage({ s, act }: { s: RoomState; act: Act }) {
     <div className="space-y-4">
       <div className="card">
         <StepHeader s={s} step="extra" title="Can you live with this?">
-          You picked different things, so the AI suggested a compromise based on everyone&apos;s answers.
+          No single option came out on top, so the AI suggested a compromise based on everyone&apos;s answers,
+          reactions and discussion.
         </StepHeader>
       </div>
       <Recommendation s={s} payload={rec} title="AI compromise" />
@@ -379,7 +580,7 @@ export function CompromiseStage({ s, act }: { s: RoomState; act: Act }) {
       )}
       <NextUp>if everyone accepts, it&apos;s decided. If anyone rejects it, you can each invite someone to break the tie.</NextUp>
       <section className="space-y-2">
-        <h3 className="font-semibold">Everyone&apos;s picks</h3>
+        <h3 className="font-semibold">Everyone&apos;s reactions</h3>
         <OptionList s={s} showPicks highlight={rec.optionId} />
       </section>
     </div>
@@ -519,11 +720,11 @@ export function ResultStage({ s }: { s: RoomState }) {
         />
       )}
       <section className="space-y-2">
-        <h3 className="font-semibold">How everyone picked</h3>
+        <h3 className="font-semibold">How everyone reacted</h3>
         <OptionList s={s} showPicks highlight={res.optionId} />
-        {s.picks.length === 0 && (
+        {s.reactions.length === 0 && (
           <p className="text-sm text-stone-500">
-            Individual picks aren&apos;t shown to you because you joined after they were revealed.
+            Individual reactions aren&apos;t shown to you because you joined after they were revealed.
           </p>
         )}
       </section>
